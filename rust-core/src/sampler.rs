@@ -46,21 +46,42 @@ impl Sampler {
     }
 
     pub fn sample(&mut self, logits: &mut [f32], history: &[u32]) -> u32 {
-        if self.cfg.repeat_penalty > 1.0 && !history.is_empty() {
+        if logits.is_empty() {
+            return 0;
+        }
+
+        // Replace any NaN/Inf logits before repeat penalty and softmax so stochastic sampling stays finite.
+        for v in logits.iter_mut() {
+            if !v.is_finite() {
+                *v = -1e9;
+            }
+        }
+
+        let penalty = if self.cfg.repeat_penalty.is_finite() && self.cfg.repeat_penalty > 1.0 {
+            self.cfg.repeat_penalty
+        } else {
+            1.0
+        };
+        if penalty > 1.0 && !history.is_empty() {
             let start = history.len().saturating_sub(self.cfg.repeat_window);
             for &tok in &history[start..] {
                 let idx = tok as usize;
                 if idx < logits.len() {
                     if logits[idx] > 0.0 {
-                        logits[idx] /= self.cfg.repeat_penalty;
+                        logits[idx] /= penalty;
                     } else {
-                        logits[idx] *= self.cfg.repeat_penalty;
+                        logits[idx] *= penalty;
                     }
                 }
             }
         }
 
-        if self.cfg.temperature <= 1e-6 {
+        let temp = if self.cfg.temperature.is_finite() {
+            self.cfg.temperature
+        } else {
+            0.0
+        };
+        if temp <= 1e-6 {
             let mut best_idx = 0usize;
             let mut best_val = f32::NEG_INFINITY;
             for (i, &v) in logits.iter().enumerate() {
@@ -72,7 +93,7 @@ impl Sampler {
             return best_idx as u32;
         }
 
-        let inv_temp = 1.0 / self.cfg.temperature;
+        let inv_temp = 1.0 / temp;
         let mut max_l = f32::NEG_INFINITY;
         for v in logits.iter_mut() {
             *v *= inv_temp;
@@ -80,13 +101,21 @@ impl Sampler {
                 max_l = *v;
             }
         }
+        if !max_l.is_finite() {
+            return 0;
+        }
 
         let mut probs: Vec<(usize, f32)> = Vec::with_capacity(logits.len());
         let mut sum = 0.0f32;
         for (i, &v) in logits.iter().enumerate() {
             let p = (v - max_l).exp();
-            sum += p;
-            probs.push((i, p));
+            if p.is_finite() {
+                sum += p;
+                probs.push((i, p));
+            }
+        }
+        if probs.is_empty() || sum <= 0.0 || !sum.is_finite() {
+            return 0;
         }
         let inv_sum = 1.0 / sum;
         for pair in probs.iter_mut() {
@@ -129,5 +158,19 @@ impl Sampler {
             }
         }
         probs[0].0 as u32
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sample_handles_empty_and_nonfinite_logits_without_panic() {
+        let mut sampler = Sampler::new(SamplerConfig::default(), 123);
+        assert_eq!(sampler.sample(&mut [], &[]), 0);
+        let mut bad = [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 1.5];
+        let tok = sampler.sample(&mut bad, &[0, 1]);
+        assert!((tok as usize) < bad.len());
     }
 }

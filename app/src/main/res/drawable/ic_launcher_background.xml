@@ -1,0 +1,61 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- Obsidian Void Base -->
+    <path
+        android:fillColor="#05070B"
+        android:pathData="M0,0 L108,0 L108,108 L0,108 Z" />
+
+    <!-- Subtle SM8750 Amber Horizon Glow -->
+    <path android:pathData="M0,0 L108,0 L108,108 L0,108 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:centerX="77.76"
+                android:centerY="84.24"
+                android:gradientRadius="77.76"
+                android:type="radial">
+                <item
+                    android:color="#2BF5A524"
+                    android:offset="0.0" />
+                <item
+                    android:color="#0CF5A524"
+                    android:offset="0.55" />
+                <item
+                    android:color="#0005070B"
+                    android:offset="1.0" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Precision Contour Rings centered at (80, 76) -->
+    <path
+        android:pathData="M80,52 A24,24 0 1,0 80,100 A24,24 0 1,0 80,52 Z"
+        android:strokeAlpha="0.08"
+        android:strokeColor="#FFFFFF"
+        android:strokeWidth="1" />
+    <path
+        android:pathData="M80,42 A34,34 0 1,0 80,110 A34,34 0 1,0 80,42 Z"
+        android:strokeAlpha="0.065"
+        android:strokeColor="#FFFFFF"
+        android:strokeWidth="1" />
+    <path
+        android:pathData="M80,32 A44,44 0 1,0 80,120 A44,44 0 1,0 80,32 Z"
+        android:strokeAlpha="0.05"
+        android:strokeColor="#FFFFFF"
+        android:strokeWidth="1" />
+    <path
+        android:pathData="M80,22 A54,54 0 1,0 80,130 A54,54 0 1,0 80,22 Z"
+        android:strokeAlpha="0.035"
+        android:strokeColor="#FFFFFF"
+        android:strokeWidth="1" />
+    <path
+        android:pathData="M80,12 A64,64 0 1,0 80,140 A64,64 0 1,0 80,12 Z"
+        android:strokeAlpha="0.13"
+        android:strokeColor="#F5A524"
+        android:strokeWidth="1" />
+</vector>

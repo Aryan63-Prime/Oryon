@@ -1,1 +1,12 @@
 rust-core/target/
+.gradle/
+.kotlin/
+build/
+app/build/
+app/src/main/jniLibs/
+*.apk
+local.properties
+*.keystore
+*.jks
+.env*
+.DS_Store

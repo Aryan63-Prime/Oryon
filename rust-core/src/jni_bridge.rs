@@ -1,15 +1,20 @@
+use crate::config::MAX_SEQ_LEN;
 use crate::gguf::load_gguf;
 use crate::model::{RunState, Transformer};
-use crate::npu_qnn::probe_hardware;
-use crate::npu_qnn::qnn_status;
+use crate::npu_qnn::{probe_hardware, qnn_status};
 use crate::sampler::{Sampler, SamplerConfig};
-use crate::tokenizer::BpeTokenizer;
+use crate::tokenizer::{BpeTokenizer, MAX_TOKEN_BYTES};
 use crate::vulkan_gpu::VulkanGpu;
 use jni::objects::{JClass, JObject, JString, JValue};
 use jni::sys::{jfloat, jint, jlong, jstring};
 use jni::JNIEnv;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
-use std::sync::atomic::{AtomicBool, Ordering};
+
+const MAX_GEN_BYTES: usize = 1024 * 1024;
+const STOP_MARKER_TAIL_CAP: usize = 64;
 
 struct EngineHandle {
     model: Transformer,
@@ -19,8 +24,58 @@ struct EngineHandle {
     backend_mode: i32,
     active_backend: String,
     gpu: VulkanGpu,
-    cancelled: AtomicBool,
     native_lib_dir: String,
+}
+
+#[derive(Clone)]
+struct EngineSlot {
+    engine: Arc<Mutex<EngineHandle>>,
+    cancelled: Arc<AtomicBool>,
+}
+
+static HANDLE_TABLE: OnceLock<Mutex<HashMap<jlong, EngineSlot>>> = OnceLock::new();
+static NEXT_HANDLE_ID: AtomicI64 = AtomicI64::new(1);
+
+fn handle_table() -> &'static Mutex<HashMap<jlong, EngineSlot>> {
+    HANDLE_TABLE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn insert_handle(handle: EngineHandle) -> jlong {
+    let id = NEXT_HANDLE_ID.fetch_add(1, Ordering::Relaxed);
+    let slot = EngineSlot {
+        engine: Arc::new(Mutex::new(handle)),
+        cancelled: Arc::new(AtomicBool::new(false)),
+    };
+    if let Ok(mut map) = handle_table().lock() {
+        map.insert(id, slot);
+        id
+    } else {
+        0
+    }
+}
+
+fn get_slot(handle: jlong) -> Option<EngineSlot> {
+    if handle <= 0 {
+        return None;
+    }
+    handle_table().lock().ok()?.get(&handle).cloned()
+}
+
+fn remove_slot(handle: jlong) -> Option<EngineSlot> {
+    if handle <= 0 {
+        return None;
+    }
+    handle_table().lock().ok()?.remove(&handle)
+}
+
+fn jstring_or_empty(env: &mut JNIEnv, text: &str) -> jstring {
+    match env.new_string(text) {
+        Ok(s) => s.into_raw(),
+        Err(_) => env
+            .new_string("")
+            .map(|s| s.into_raw())
+            .unwrap_or(std::ptr::null_mut()),
+    }
 }
 
 fn now_seed() -> u64 {
@@ -41,9 +96,7 @@ pub extern "system" fn Java_com_oryon_ai_OryonEngine_nativeProbeHardware(
         .map(|s| s.into())
         .unwrap_or_default();
     let status = probe_hardware(&dir);
-    env.new_string(status.active_backend)
-        .map(|s| s.into_raw())
-        .unwrap_or(std::ptr::null_mut())
+    jstring_or_empty(&mut env, status.active_backend)
 }
 
 #[no_mangle]
@@ -68,17 +121,28 @@ pub extern "system" fn Java_com_oryon_ai_OryonEngine_nativeLoadModel(
         .map(|s| s.into())
         .unwrap_or_default();
 
-    let loaded = if m_path.to_lowercase().ends_with(".gguf") {
-        load_gguf(&m_path, (max_ctx as usize).max(256))
+    let safe_max_ctx = if max_ctx <= 0 {
+        256
     } else {
-        Transformer::load_oryn(&m_path).and_then(|m| {
+        (max_ctx as usize).clamp(1, MAX_SEQ_LEN)
+    };
+
+    let loaded = if m_path.to_lowercase().ends_with(".gguf") {
+        load_gguf(&m_path, safe_max_ctx)
+    } else {
+        Transformer::load_oryn_with_cap(&m_path, safe_max_ctx).and_then(|m| {
             let tok = BpeTokenizer::load(&t_path)?;
+            tok.validate_for_vocab_size(m.config.vocab_size)?;
             Ok((m, tok))
         })
     };
 
     match loaded {
         Ok((model, tokenizer)) => {
+            let state = match RunState::try_new(&model.config) {
+                Ok(s) => s,
+                Err(_) => return 0,
+            };
             let _hw = probe_hardware(&lib_dir);
             let gpu = VulkanGpu::probe();
             let active_backend = if gpu.available {
@@ -93,8 +157,7 @@ pub extern "system" fn Java_com_oryon_ai_OryonEngine_nativeLoadModel(
                 model.estimated_ram_mb(),
                 active_backend
             );
-            let state = RunState::new(&model.config);
-            let handle = Box::new(EngineHandle {
+            insert_handle(EngineHandle {
                 model,
                 tokenizer,
                 state,
@@ -102,10 +165,8 @@ pub extern "system" fn Java_com_oryon_ai_OryonEngine_nativeLoadModel(
                 backend_mode: 0,
                 active_backend,
                 gpu,
-                cancelled: AtomicBool::new(false),
                 native_lib_dir: lib_dir,
-            });
-            Box::into_raw(handle) as jlong
+            })
         }
         Err(_) => 0,
     }
@@ -117,10 +178,12 @@ pub extern "system" fn Java_com_oryon_ai_OryonEngine_nativeModelInfo(
     _class: JClass,
     handle: jlong,
 ) -> jstring {
-    if handle == 0 {
+    let Some(slot) = get_slot(handle) else {
         return std::ptr::null_mut();
-    }
-    let eng = unsafe { &*(handle as *const EngineHandle) };
+    };
+    let Ok(eng) = slot.engine.lock() else {
+        return std::ptr::null_mut();
+    };
     env.new_string(&eng.backend_info)
         .map(|s| s.into_raw())
         .unwrap_or(std::ptr::null_mut())
@@ -128,17 +191,17 @@ pub extern "system" fn Java_com_oryon_ai_OryonEngine_nativeModelInfo(
 
 #[no_mangle]
 pub extern "system" fn Java_com_oryon_ai_OryonEngine_nativeSetBackend(
-    env: JNIEnv,
+    mut env: JNIEnv,
     _class: JClass,
     handle: jlong,
     mode: jint,
 ) -> jstring {
-    if handle == 0 {
-        return env.new_string("CPU: ARM64 NEON (6 threads)")
-            .map(|s| s.into_raw())
-            .unwrap_or(std::ptr::null_mut());
-    }
-    let eng = unsafe { &mut *(handle as *mut EngineHandle) };
+    let Some(slot) = get_slot(handle) else {
+        return jstring_or_empty(&mut env, "CPU: ARM64 NEON (6 threads)");
+    };
+    let Ok(mut eng) = slot.engine.lock() else {
+        return jstring_or_empty(&mut env, "CPU: ARM64 NEON (6 threads)");
+    };
     let status = match mode {
         1 => "CPU: ARM64 NEON (6 threads)".to_string(),
         2 => {
@@ -166,13 +229,12 @@ pub extern "system" fn Java_com_oryon_ai_OryonEngine_nativeSetBackend(
     };
     eng.backend_mode = mode;
     eng.active_backend = status.clone();
-    eng.backend_info = eng.backend_info
+    eng.backend_info = eng
+        .backend_info
         .rsplit_once(" | ")
         .map(|(prefix, _)| format!("{} | {}", prefix, status))
         .unwrap_or_else(|| status.clone());
-    env.new_string(status)
-        .map(|s| s.into_raw())
-        .unwrap_or(std::ptr::null_mut())
+    jstring_or_empty(&mut env, &status)
 }
 
 #[no_mangle]
@@ -181,9 +243,8 @@ pub extern "system" fn Java_com_oryon_ai_OryonEngine_nativeCancelGeneration(
     _class: JClass,
     handle: jlong,
 ) {
-    if handle != 0 {
-        let eng = unsafe { &*(handle as *const EngineHandle) };
-        eng.cancelled.store(true, Ordering::Release);
+    if let Some(slot) = get_slot(handle) {
+        slot.cancelled.store(true, Ordering::Release);
     }
 }
 
@@ -199,23 +260,26 @@ pub extern "system" fn Java_com_oryon_ai_OryonEngine_nativeGenerate(
     min_p: jfloat,
     callback: JObject,
 ) -> jstring {
-    if handle == 0 {
+    let Some(slot) = get_slot(handle) else {
         return std::ptr::null_mut();
-    }
-    let eng = unsafe { &mut *(handle as *mut EngineHandle) };
+    };
+    let Ok(mut eng_guard) = slot.engine.lock() else {
+        return std::ptr::null_mut();
+    };
+    let eng = &mut *eng_guard;
     let prompt_str: String = match env.get_string(&prompt) {
         Ok(s) => s.into(),
         Err(_) => return std::ptr::null_mut(),
     };
 
-    let n_threads = (threads as usize).clamp(1, 8);
-    let max_gen = (max_tokens as usize).clamp(1, 1024);
+    let n_threads = if threads <= 0 { 1 } else { (threads as usize).clamp(1, 8) };
+    let max_gen = if max_tokens <= 0 { 1 } else { (max_tokens as usize).clamp(1, 1024) };
     let prompt_tokens = eng.tokenizer.encode(&prompt_str, eng.model.config.add_bos);
     let max_pos = eng
         .model
         .config
         .max_seq_len
-        .min(prompt_tokens.len() + max_gen);
+        .min(prompt_tokens.len().saturating_add(max_gen));
 
     let mut sampler = Sampler::new(
         SamplerConfig {
@@ -229,16 +293,24 @@ pub extern "system" fn Java_com_oryon_ai_OryonEngine_nativeGenerate(
     let mut history = Vec::with_capacity(max_pos);
     let mut pos = 0usize;
     let mut gpu_executed = false;
+    slot.cancelled.store(false, Ordering::Release);
 
     for &pt in &prompt_tokens {
-        if pos >= max_pos {
+        if pos >= max_pos || slot.cancelled.load(Ordering::Acquire) {
             break;
         }
         if eng.backend_mode == 2 {
-            eng.model.forward(pt as usize, pos, &mut eng.state, n_threads,
-                Some(&mut eng.gpu), &mut gpu_executed);
+            eng.model.forward(
+                pt as usize,
+                pos,
+                &mut eng.state,
+                n_threads,
+                Some(&mut eng.gpu),
+                &mut gpu_executed,
+            );
         } else {
-            eng.model.forward(pt as usize, pos, &mut eng.state, n_threads, None, &mut gpu_executed);
+            eng.model
+                .forward(pt as usize, pos, &mut eng.state, n_threads, None, &mut gpu_executed);
         }
         history.push(pt);
         pos += 1;
@@ -246,48 +318,83 @@ pub extern "system" fn Java_com_oryon_ai_OryonEngine_nativeGenerate(
 
     let t0 = Instant::now();
     let mut generated = 0usize;
-    let mut full_out = String::new();
-    eng.cancelled.store(false, Ordering::Release);
+    let mut total_bytes = 0usize;
+    let mut tail_out = String::with_capacity(STOP_MARKER_TAIL_CAP);
 
-    while generated < max_gen && pos < max_pos {
-        if eng.cancelled.load(Ordering::Acquire) {
+    while generated < max_gen && pos < max_pos && total_bytes < MAX_GEN_BYTES {
+        if slot.cancelled.load(Ordering::Acquire) {
             break;
         }
         let next_tok = sampler.sample(&mut eng.state.logits, &history);
         if next_tok == eng.tokenizer.eos_id {
             break;
         }
-        let piece = eng.tokenizer.decode_token(next_tok);
-        full_out.push_str(&piece);
-
-        // Stream token piece directly to Kotlin UI callback
-        if let Ok(jpiece) = env.new_string(&piece) {
-            let _ = env.call_method(
-                &callback,
-                "onToken",
-                "(Ljava/lang/String;)V",
-                &[JValue::Object(&jpiece)],
-            );
+        let mut piece = eng.tokenizer.decode_token(next_tok);
+        if piece.len() > MAX_TOKEN_BYTES {
+            piece.truncate(MAX_TOKEN_BYTES);
+            while !piece.is_char_boundary(piece.len()) && !piece.is_empty() {
+                piece.pop();
+            }
+        }
+        let remaining_budget = MAX_GEN_BYTES.saturating_sub(total_bytes);
+        if piece.len() > remaining_budget {
+            piece.truncate(remaining_budget);
+            while !piece.is_char_boundary(piece.len()) && !piece.is_empty() {
+                piece.pop();
+            }
+        }
+        total_bytes = total_bytes.saturating_add(piece.len());
+        tail_out.push_str(&piece);
+        if tail_out.len() > STOP_MARKER_TAIL_CAP {
+            let mut trim_from = tail_out.len() - STOP_MARKER_TAIL_CAP;
+            while !tail_out.is_char_boundary(trim_from) && trim_from < tail_out.len() {
+                trim_from += 1;
+            }
+            tail_out.drain(..trim_from);
         }
 
-        // Stop cleanly on Q&A turn boundary for micro checkpoints
-        if full_out.ends_with("\n\nQ:") || full_out.ends_with("<|im_end|>") {
+        // Release the local JString reference immediately on every token and bail on Java exceptions.
+        let callback_ok = env
+            .with_local_frame(16, |env| -> jni::errors::Result<()> {
+                let jpiece = env.new_string(&piece)?;
+                env.call_method(
+                    &callback,
+                    "onToken",
+                    "(Ljava/lang/String;)V",
+                    &[JValue::Object(&jpiece)],
+                )?;
+                Ok(())
+            })
+            .is_ok()
+            && !env.exception_check().unwrap_or(true);
+        if !callback_ok {
+            break;
+        }
+
+        if tail_out.ends_with("\n\nQ:") || tail_out.ends_with("<|im_end|>") {
             break;
         }
 
         history.push(next_tok);
         if eng.backend_mode == 2 {
-            eng.model.forward(next_tok as usize, pos, &mut eng.state, n_threads,
-                Some(&mut eng.gpu), &mut gpu_executed);
+            eng.model.forward(
+                next_tok as usize,
+                pos,
+                &mut eng.state,
+                n_threads,
+                Some(&mut eng.gpu),
+                &mut gpu_executed,
+            );
         } else {
-            eng.model.forward(next_tok as usize, pos, &mut eng.state, n_threads, None, &mut gpu_executed);
+            eng.model
+                .forward(next_tok as usize, pos, &mut eng.state, n_threads, None, &mut gpu_executed);
         }
         pos += 1;
         generated += 1;
     }
 
     let secs = t0.elapsed().as_secs_f64().max(1e-6);
-    let cancelled = eng.cancelled.load(Ordering::Acquire);
+    let cancelled = slot.cancelled.load(Ordering::Acquire);
     let displayed_backend = if eng.backend_mode == 2 && gpu_executed {
         format!("GPU: {} (Vulkan)", eng.gpu.gpu_name())
     } else if eng.backend_mode == 2 {
@@ -313,9 +420,77 @@ pub extern "system" fn Java_com_oryon_ai_OryonEngine_nativeRelease(
     _class: JClass,
     handle: jlong,
 ) {
-    if handle != 0 {
-        unsafe {
-            let _ = Box::from_raw(handle as *mut EngineHandle);
+    drop(remove_slot(handle));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{ModelConfig, QuantType};
+    use crate::model::LayerWeights;
+    use crate::quant::WeightMatrix;
+
+    fn dummy_engine() -> EngineHandle {
+        let cfg = ModelConfig {
+            quant_type: QuantType::F32,
+            vocab_size: 4,
+            dim: 4,
+            hidden_dim: 4,
+            n_layers: 1,
+            n_heads: 2,
+            n_kv_heads: 2,
+            max_seq_len: 8,
+            rope_theta: 10000.0,
+            rms_eps: 1e-5,
+            tied_embeddings: true,
+            add_bos: false,
+        };
+        let state = RunState::try_new(&cfg).unwrap();
+        let eye = |r: usize, c: usize| WeightMatrix::F32 {
+            rows: r,
+            cols: c,
+            data: vec![0.0; r * c],
+        };
+        let model = Transformer {
+            config: cfg,
+            token_embedding: eye(4, 4),
+            layers: vec![LayerWeights {
+                attn_norm: vec![1.0; 4],
+                wq: eye(4, 4),
+                wk: eye(4, 4),
+                wv: eye(4, 4),
+                wo: eye(4, 4),
+                ffn_norm: vec![1.0; 4],
+                w_gate: eye(4, 4),
+                w_up: eye(4, 4),
+                w_down: eye(4, 4),
+            }],
+            final_norm: vec![1.0; 4],
+            lm_head: None,
+        };
+        let tokenizer = BpeTokenizer::from_gguf_vocab(vec![b"a".to_vec(); 4], 0, 1);
+        EngineHandle {
+            model,
+            tokenizer,
+            state,
+            backend_info: "test".to_string(),
+            backend_mode: 1,
+            active_backend: "CPU".to_string(),
+            gpu: VulkanGpu::probe(),
+            native_lib_dir: String::new(),
         }
+    }
+
+    #[test]
+    fn handle_table_double_release_and_concurrent_borrow_safe() {
+        let id = insert_handle(dummy_engine());
+        assert!(id > 0);
+        let borrowed = get_slot(id).expect("slot present");
+        let _guard = borrowed.engine.lock().unwrap();
+        // Removing while borrowed only drops after guard is released; second removal is a no-op.
+        let removed_first = remove_slot(id);
+        assert!(removed_first.is_some());
+        assert!(remove_slot(id).is_none());
+        assert!(get_slot(id).is_none());
     }
 }

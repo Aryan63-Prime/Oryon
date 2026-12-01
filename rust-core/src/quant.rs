@@ -11,6 +11,7 @@ pub const BLOCK_SIZE: usize = 32;
 const PARALLEL_ROW_THRESHOLD: usize = 256;
 
 #[derive(Clone)]
+#[allow(non_camel_case_types)]
 pub enum WeightMatrix {
     F32 {
         rows: usize,
@@ -78,17 +79,29 @@ impl WeightMatrix {
 
     pub fn dequantize_row(&self, row: usize, out: &mut [f32]) {
         let cols = self.cols();
+        if cols == 0 || row >= self.rows() || out.len() != cols {
+            out.fill(0.0);
+            return;
+        }
         match self {
             Self::F32 { data, .. } => {
-                let start = row * cols;
-                out.copy_from_slice(&data[start..start + cols]);
+                if let Some(slice) = row.checked_mul(cols).and_then(|s| s.checked_add(cols).and_then(|e| data.get(s..e))) {
+                    out.copy_from_slice(slice);
+                } else {
+                    out.fill(0.0);
+                }
             }
             Self::Q8_0 { scales, quants, .. } => {
+                if cols % BLOCK_SIZE != 0 {
+                    out.fill(0.0);
+                    return;
+                }
                 let blocks_per_row = cols / BLOCK_SIZE;
-                let b0 = row * blocks_per_row;
+                let Some(b0) = row.checked_mul(blocks_per_row) else { out.fill(0.0); return; };
                 for b in 0..blocks_per_row {
-                    let scale = scales[b0 + b];
-                    let q_slice = &quants[(b0 + b) * BLOCK_SIZE..(b0 + b + 1) * BLOCK_SIZE];
+                    let Some(&scale) = scales.get(b0 + b) else { out.fill(0.0); return; };
+                    let q_start = (b0 + b) * BLOCK_SIZE;
+                    let Some(q_slice) = quants.get(q_start..q_start + BLOCK_SIZE) else { out.fill(0.0); return; };
                     let dst = &mut out[b * BLOCK_SIZE..(b + 1) * BLOCK_SIZE];
                     for i in 0..BLOCK_SIZE {
                         dst[i] = (q_slice[i] as f32) * scale;
@@ -96,11 +109,16 @@ impl WeightMatrix {
                 }
             }
             Self::Q4_0 { scales, packed, .. } => {
+                if cols % BLOCK_SIZE != 0 {
+                    out.fill(0.0);
+                    return;
+                }
                 let blocks_per_row = cols / BLOCK_SIZE;
-                let b0 = row * blocks_per_row;
+                let Some(b0) = row.checked_mul(blocks_per_row) else { out.fill(0.0); return; };
                 for b in 0..blocks_per_row {
-                    let scale = scales[b0 + b];
-                    let p_slice = &packed[(b0 + b) * (BLOCK_SIZE / 2)..(b0 + b + 1) * (BLOCK_SIZE / 2)];
+                    let Some(&scale) = scales.get(b0 + b) else { out.fill(0.0); return; };
+                    let p_start = (b0 + b) * (BLOCK_SIZE / 2);
+                    let Some(p_slice) = packed.get(p_start..p_start + (BLOCK_SIZE / 2)) else { out.fill(0.0); return; };
                     let dst = &mut out[b * BLOCK_SIZE..(b + 1) * BLOCK_SIZE];
                     for i in 0..(BLOCK_SIZE / 2) {
                         let byte = p_slice[i];
@@ -112,21 +130,42 @@ impl WeightMatrix {
             Self::Q4_K { blocks, .. } => dequant_q4_k_row(cols, row, blocks, out),
             Self::Q6_K { blocks, .. } => dequant_q6_k_row(cols, row, blocks, out),
             Self::F32Mmap { mmap, offset, .. } => {
-                let start = offset + row * cols * 4;
-                let bytes = &mmap[start..start + cols * 4];
-                for i in 0..cols {
-                    out[i] = f32::from_le_bytes(bytes[i * 4..i * 4 + 4].try_into().unwrap());
+                let Some(row_bytes) = cols.checked_mul(4) else { out.fill(0.0); return; };
+                let Some(start) = row.checked_mul(row_bytes).and_then(|d| offset.checked_add(d)) else {
+                    out.fill(0.0);
+                    return;
+                };
+                if let Some(bytes) = start.checked_add(row_bytes).and_then(|end| mmap.get(start..end)) {
+                    for i in 0..cols {
+                        out[i] = f32::from_le_bytes(bytes[i * 4..i * 4 + 4].try_into().unwrap());
+                    }
+                } else {
+                    out.fill(0.0);
                 }
             }
             Self::Q4KMmap { mmap, offset, .. } => {
-                let super_blocks = cols / 256;
-                let start = offset + row * super_blocks * 144;
-                dequant_q4_k_row(cols, 0, &mmap[start..start + super_blocks * 144], out);
+                if cols % QK_K != 0 { out.fill(0.0); return; }
+                let row_bytes = (cols / QK_K) * BLOCK_Q4_K;
+                if let Some(slice) = row.checked_mul(row_bytes)
+                    .and_then(|d| offset.checked_add(d))
+                    .and_then(|s| s.checked_add(row_bytes).and_then(|e| mmap.get(s..e)))
+                {
+                    dequant_q4_k_row(cols, 0, slice, out);
+                } else {
+                    out.fill(0.0);
+                }
             }
             Self::Q6KMmap { mmap, offset, .. } => {
-                let super_blocks = cols / 256;
-                let start = offset + row * super_blocks * 210;
-                dequant_q6_k_row(cols, 0, &mmap[start..start + super_blocks * 210], out);
+                if cols % QK_K != 0 { out.fill(0.0); return; }
+                let row_bytes = (cols / QK_K) * BLOCK_Q6_K;
+                if let Some(slice) = row.checked_mul(row_bytes)
+                    .and_then(|d| offset.checked_add(d))
+                    .and_then(|s| s.checked_add(row_bytes).and_then(|e| mmap.get(s..e)))
+                {
+                    dequant_q6_k_row(cols, 0, slice, out);
+                } else {
+                    out.fill(0.0);
+                }
             }
         }
     }
@@ -134,6 +173,10 @@ impl WeightMatrix {
     pub fn matvec(&self, x: &[f32], out: &mut [f32], n_threads: usize) {
         let rows = self.rows();
         let cols = self.cols();
+        if rows == 0 || cols == 0 || x.len() != cols || out.len() != rows {
+            out.fill(0.0);
+            return;
+        }
         let use_threads = if rows < PARALLEL_ROW_THRESHOLD {
             1
         } else {
@@ -142,6 +185,10 @@ impl WeightMatrix {
 
         match self {
             Self::F32 { data, .. } => {
+                if data.len() < rows.saturating_mul(cols) {
+                    out.fill(0.0);
+                    return;
+                }
                 if use_threads == 1 {
                     for r in 0..rows {
                         out[r] = dot_f32(&data[r * cols..(r + 1) * cols], x);
@@ -162,47 +209,94 @@ impl WeightMatrix {
                 }
             }
             Self::Q4_K { blocks, .. } => {
+                if cols % QK_K != 0 || blocks.len() < rows.saturating_mul((cols / QK_K) * BLOCK_Q4_K) {
+                    out.fill(0.0);
+                    return;
+                }
+                let mut row_buf = vec![0.0f32; cols];
                 for r in 0..rows {
-                    out[r] = dot_q4_k_row(blocks, r, cols, x);
+                    dequant_q4_k_row(cols, r, blocks, &mut row_buf);
+                    out[r] = dot_f32(&row_buf, x);
                 }
             }
             Self::Q6_K { blocks, .. } => {
+                if cols % QK_K != 0 || blocks.len() < rows.saturating_mul((cols / QK_K) * BLOCK_Q6_K) {
+                    out.fill(0.0);
+                    return;
+                }
+                let mut row_buf = vec![0.0f32; cols];
                 for r in 0..rows {
-                    out[r] = dot_q6_k_row(blocks, r, cols, x);
+                    dequant_q6_k_row(cols, r, blocks, &mut row_buf);
+                    out[r] = dot_f32(&row_buf, x);
                 }
             }
             Self::F32Mmap { mmap, offset, .. } => {
+                let Some(row_bytes) = cols.checked_mul(4) else { out.fill(0.0); return; };
                 for r in 0..rows {
-                    let start = offset + r * cols * 4;
+                    let Some(bytes) = r.checked_mul(row_bytes)
+                        .and_then(|d| offset.checked_add(d))
+                        .and_then(|s| s.checked_add(row_bytes).and_then(|e| mmap.get(s..e)))
+                    else {
+                        out.fill(0.0);
+                        return;
+                    };
                     let mut sum = 0.0f32;
                     for i in 0..cols {
-                        let w = f32::from_le_bytes(mmap[start + i * 4..start + i * 4 + 4].try_into().unwrap());
+                        let w = f32::from_le_bytes(bytes[i * 4..i * 4 + 4].try_into().unwrap());
                         sum += w * x[i];
                     }
                     out[r] = sum;
                 }
             }
             Self::Q4KMmap { mmap, offset, .. } => {
+                if cols % QK_K != 0 {
+                    out.fill(0.0);
+                    return;
+                }
+                let row_bytes = (cols / QK_K) * BLOCK_Q4_K;
+                let mut row_buf = vec![0.0f32; cols];
                 for r in 0..rows {
-                    let super_blocks = cols / 256;
-                    let start = offset + r * super_blocks * 144;
-                    let mut row = vec![0.0f32; cols];
-                    dequant_q4_k_row(cols, 0, &mmap[start..start + super_blocks * 144], &mut row);
-                    out[r] = row.iter().zip(x).map(|(&w, &v)| w * v).sum();
+                    let Some(slice) = r.checked_mul(row_bytes)
+                        .and_then(|d| offset.checked_add(d))
+                        .and_then(|s| s.checked_add(row_bytes).and_then(|e| mmap.get(s..e)))
+                    else {
+                        out.fill(0.0);
+                        return;
+                    };
+                    dequant_q4_k_row(cols, 0, slice, &mut row_buf);
+                    out[r] = dot_f32(&row_buf, x);
                 }
             }
             Self::Q6KMmap { mmap, offset, .. } => {
+                if cols % QK_K != 0 {
+                    out.fill(0.0);
+                    return;
+                }
+                let row_bytes = (cols / QK_K) * BLOCK_Q6_K;
+                let mut row_buf = vec![0.0f32; cols];
                 for r in 0..rows {
-                    let super_blocks = cols / 256;
-                    let start = offset + r * super_blocks * 210;
-                    let mut row = vec![0.0f32; cols];
-                    dequant_q6_k_row(cols, 0, &mmap[start..start + super_blocks * 210], &mut row);
-                    out[r] = row.iter().zip(x).map(|(&w, &v)| w * v).sum();
+                    let Some(slice) = r.checked_mul(row_bytes)
+                        .and_then(|d| offset.checked_add(d))
+                        .and_then(|s| s.checked_add(row_bytes).and_then(|e| mmap.get(s..e)))
+                    else {
+                        out.fill(0.0);
+                        return;
+                    };
+                    dequant_q6_k_row(cols, 0, slice, &mut row_buf);
+                    out[r] = dot_f32(&row_buf, x);
                 }
             }
             Self::Q8_0 { scales, quants, .. } => {
-                let (x_scales, x_quants) = quantize_vec_q8(x);
+                if cols % BLOCK_SIZE != 0 {
+                    out.fill(0.0);
+                    return;
+                }
                 let blocks_per_row = cols / BLOCK_SIZE;
+                if scales.len() < rows.saturating_mul(blocks_per_row) || quants.len() < rows.saturating_mul(cols) {
+                    out.fill(0.0);
+                    return;
+                }
+                let (x_scales, x_quants) = quantize_vec_q8(x);
                 if use_threads == 1 {
                     for r in 0..rows {
                         out[r] = dot_q8_row(
@@ -235,9 +329,17 @@ impl WeightMatrix {
                 }
             }
             Self::Q4_0 { scales, packed, .. } => {
-                let (x_scales, x_quants) = quantize_vec_q8(x);
+                if cols % BLOCK_SIZE != 0 {
+                    out.fill(0.0);
+                    return;
+                }
                 let blocks_per_row = cols / BLOCK_SIZE;
                 let bytes_per_row = cols / 2;
+                if scales.len() < rows.saturating_mul(blocks_per_row) || packed.len() < rows.saturating_mul(bytes_per_row) {
+                    out.fill(0.0);
+                    return;
+                }
+                let (x_scales, x_quants) = quantize_vec_q8(x);
                 if use_threads == 1 {
                     for r in 0..rows {
                         out[r] = dot_q4_row(
@@ -278,9 +380,27 @@ impl WeightMatrix {
         cols: usize,
         qtype: QuantType,
     ) -> io::Result<Self> {
+        let total = rows.checked_mul(cols).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "Matrix dimensions overflow usize")
+        })?;
+        if rows == 0 || cols == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Matrix rows and cols must be > 0",
+            ));
+        }
         match qtype {
             QuantType::F32 => {
-                let mut raw = vec![0u8; rows * cols * 4];
+                let byte_len = total.checked_mul(4).ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidData, "F32 matrix byte size overflow")
+                })?;
+                if byte_len > crate::config::MAX_RUNSTATE_BYTES {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "F32 matrix exceeds maximum allowed allocation size",
+                    ));
+                }
+                let mut raw = vec![0u8; byte_len];
                 r.read_exact(&mut raw)?;
                 let data = raw
                     .chunks_exact(4)
@@ -289,9 +409,24 @@ impl WeightMatrix {
                 Ok(Self::F32 { rows, cols, data })
             }
             QuantType::Q8_0 => {
-                let n_blocks = (rows * cols) / BLOCK_SIZE;
+                if cols % BLOCK_SIZE != 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "Q8_0 cols must be a multiple of 32",
+                    ));
+                }
+                let n_blocks = total / BLOCK_SIZE;
+                let byte_len = n_blocks.checked_mul(4 + BLOCK_SIZE).ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidData, "Q8_0 matrix byte size overflow")
+                })?;
+                if byte_len > crate::config::MAX_RUNSTATE_BYTES {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "Q8_0 matrix exceeds maximum allowed allocation size",
+                    ));
+                }
                 let mut scales = Vec::with_capacity(n_blocks);
-                let mut quants = Vec::with_capacity(rows * cols);
+                let mut quants = Vec::with_capacity(total);
                 let mut block_buf = [0u8; 4 + BLOCK_SIZE];
                 for _ in 0..n_blocks {
                     r.read_exact(&mut block_buf)?;
@@ -308,9 +443,24 @@ impl WeightMatrix {
                 })
             }
             QuantType::Q4_0 => {
-                let n_blocks = (rows * cols) / BLOCK_SIZE;
+                if cols % BLOCK_SIZE != 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "Q4_0 cols must be a multiple of 32",
+                    ));
+                }
+                let n_blocks = total / BLOCK_SIZE;
+                let byte_len = n_blocks.checked_mul(4 + BLOCK_SIZE / 2).ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidData, "Q4_0 matrix byte size overflow")
+                })?;
+                if byte_len > crate::config::MAX_RUNSTATE_BYTES {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "Q4_0 matrix exceeds maximum allowed allocation size",
+                    ));
+                }
                 let mut scales = Vec::with_capacity(n_blocks);
-                let mut packed = Vec::with_capacity((rows * cols) / 2);
+                let mut packed = Vec::with_capacity(total / 2);
                 let mut block_buf = [0u8; 4 + BLOCK_SIZE / 2];
                 for _ in 0..n_blocks {
                     r.read_exact(&mut block_buf)?;
@@ -456,18 +606,6 @@ fn dequant_q6_k_row(cols: usize, row: usize, blocks: &[u8], out: &mut [f32]) {
             out[sb * QK_K + i + 128] = d * scale as f32 * qn_high as f32;
         }
     }
-}
-
-fn dot_q4_k_row(blocks: &[u8], row: usize, cols: usize, x: &[f32]) -> f32 {
-    let mut tmp = vec![0.0f32; cols];
-    dequant_q4_k_row(cols, row, blocks, &mut tmp);
-    tmp.iter().zip(x).map(|(&w, &v)| w * v).sum()
-}
-
-fn dot_q6_k_row(blocks: &[u8], row: usize, cols: usize, x: &[f32]) -> f32 {
-    let mut tmp = vec![0.0f32; cols];
-    dequant_q6_k_row(cols, row, blocks, &mut tmp);
-    tmp.iter().zip(x).map(|(&w, &v)| w * v).sum()
 }
 
 #[cfg(test)]

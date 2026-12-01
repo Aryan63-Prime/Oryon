@@ -44,10 +44,13 @@ pub struct RunState {
 }
 
 impl RunState {
-    pub fn new(cfg: &ModelConfig) -> Self {
+    pub fn try_new(cfg: &ModelConfig) -> io::Result<Self> {
+        cfg.checked_runstate_bytes()?;
         let kv_dim = cfg.kv_dim();
         let cache_size = cfg.n_layers * cfg.max_seq_len * kv_dim;
-        Self {
+        let kv_blocks_per_pos = kv_dim.div_ceil(32);
+        let scale_size = cfg.n_layers * cfg.max_seq_len * kv_blocks_per_pos;
+        Ok(Self {
             x: vec![0.0; cfg.dim],
             xb: vec![0.0; cfg.dim],
             xb2: vec![0.0; cfg.dim],
@@ -59,10 +62,14 @@ impl RunState {
             hb2: vec![0.0; cfg.hidden_dim],
             logits: vec![0.0; cfg.vocab_size],
             key_cache: vec![0; cache_size],
-            key_cache_scales: vec![1.0; cache_size.div_ceil(32)],
+            key_cache_scales: vec![1.0; scale_size],
             value_cache: vec![0; cache_size],
-            value_cache_scales: vec![1.0; cache_size.div_ceil(32)],
-        }
+            value_cache_scales: vec![1.0; scale_size],
+        })
+    }
+
+    pub fn new(cfg: &ModelConfig) -> Self {
+        Self::try_new(cfg).expect("RunState config exceeded memory bounds")
     }
 }
 
@@ -70,8 +77,13 @@ impl Transformer {
     pub fn forward(&self, token: usize, pos: usize, state: &mut RunState, n_threads: usize,
         mut gpu: Option<&mut VulkanGpu>, gpu_executed: &mut bool) {
         let cfg = &self.config;
+        if token >= self.token_embedding.rows() || pos >= cfg.max_seq_len || cfg.dim == 0 || cfg.kv_dim() == 0 {
+            state.logits.fill(0.0);
+            return;
+        }
         let dim = cfg.dim;
         let kv_dim = cfg.kv_dim();
+        let kv_blocks_per_pos = kv_dim.div_ceil(32);
         let head_dim = cfg.head_dim();
         let kv_mul = cfg.n_heads / cfg.n_kv_heads;
         let inv_sqrt_hd = 1.0 / (head_dim as f32).sqrt();
@@ -113,8 +125,11 @@ impl Transformer {
             }
 
             let loff = l * cfg.max_seq_len * kv_dim;
-            quantize_q8_cache(&state.k, &mut state.key_cache, &mut state.key_cache_scales, loff + pos * kv_dim);
-            quantize_q8_cache(&state.v, &mut state.value_cache, &mut state.value_cache_scales, loff + pos * kv_dim);
+            let scale_loff = l * cfg.max_seq_len * kv_blocks_per_pos;
+            let val_pos_off = loff + pos * kv_dim;
+            let scale_pos_off = scale_loff + pos * kv_blocks_per_pos;
+            quantize_q8_cache(&state.k, &mut state.key_cache, &mut state.key_cache_scales, val_pos_off, scale_pos_off);
+            quantize_q8_cache(&state.v, &mut state.value_cache, &mut state.value_cache_scales, val_pos_off, scale_pos_off);
 
             state.xb.fill(0.0);
             for h in 0..cfg.n_heads {
@@ -124,9 +139,11 @@ impl Transformer {
 
                 for t in 0..=pos {
                     let k_off = loff + t * kv_dim + kv_h * head_dim;
+                    let k_scale_base = scale_loff + t * kv_blocks_per_pos;
                     let mut score = 0.0f32;
                     for i in 0..head_dim {
-                        let k_val = dequant_q8_cache(&state.key_cache, &state.key_cache_scales, k_off + i);
+                        let pos_elem = kv_h * head_dim + i;
+                        let k_val = dequant_q8_cache(&state.key_cache, &state.key_cache_scales, k_off + i, k_scale_base + pos_elem / 32);
                         score += q_head[i] * k_val;
                     }
                     att_slice[t] = score * inv_sqrt_hd;
@@ -138,8 +155,10 @@ impl Transformer {
                 for t in 0..=pos {
                     let a = att_slice[t];
                     let v_off = loff + t * kv_dim + kv_h * head_dim;
+                    let v_scale_base = scale_loff + t * kv_blocks_per_pos;
                     for i in 0..head_dim {
-                        out_head[i] += a * dequant_q8_cache(&state.value_cache, &state.value_cache_scales, v_off + i);
+                        let pos_elem = kv_h * head_dim + i;
+                        out_head[i] += a * dequant_q8_cache(&state.value_cache, &state.value_cache_scales, v_off + i, v_scale_base + pos_elem / 32);
                     }
                 }
             }
@@ -186,24 +205,86 @@ impl Transformer {
     }
 
     pub fn load_oryn<P: AsRef<Path>>(path: P) -> io::Result<Self> {
-        let mut r = BufReader::new(File::open(path)?);
-        let config = ModelConfig::read_from(&mut r)?;
+        Self::load_oryn_with_cap(path, crate::config::MAX_SEQ_LEN)
+    }
+
+    pub fn load_oryn_with_cap<P: AsRef<Path>>(path: P, max_seq_cap: usize) -> io::Result<Self> {
+        let file = File::open(path)?;
+        let file_len = usize::try_from(file.metadata()?.len()).unwrap_or(usize::MAX);
+        if file_len < crate::config::HEADER_SIZE {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "ORYN checkpoint truncated",
+            ));
+        }
+        let mut r = BufReader::new(file);
+        let mut config = ModelConfig::read_from(&mut r)?;
+        if max_seq_cap > 0 {
+            config.max_seq_len = config.max_seq_len.min(max_seq_cap);
+        }
+        config.validate()?;
+
         let q = config.quant_type;
         let dim = config.dim;
         let kv_dim = config.kv_dim();
         let hidden = config.hidden_dim;
 
+        let mut remaining = file_len - crate::config::HEADER_SIZE;
+        let expect_matrix = |rem: &mut usize, rows: usize, cols: usize| -> io::Result<()> {
+            let total = rows.checked_mul(cols).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "ORYN tensor dimensions overflow")
+            })?;
+            let needed = match q {
+                QuantType::F32 => total.checked_mul(4),
+                QuantType::Q8_0 => (total / 32).checked_mul(4 + 32),
+                QuantType::Q4_0 => (total / 32).checked_mul(4 + 16),
+                QuantType::Q4_K | QuantType::Q6_K => None,
+            }
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "ORYN tensor byte size overflow"))?;
+            if needed > *rem {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "ORYN tensor extends past end of file",
+                ));
+            }
+            *rem -= needed;
+            Ok(())
+        };
+        let expect_f32_vec = |rem: &mut usize, len: usize| -> io::Result<()> {
+            let needed = len.checked_mul(4).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "ORYN norm vector size overflow")
+            })?;
+            if needed > *rem {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "ORYN norm vector extends past end of file",
+                ));
+            }
+            *rem -= needed;
+            Ok(())
+        };
+
+        expect_matrix(&mut remaining, config.vocab_size, dim)?;
         let token_embedding = WeightMatrix::read_from(&mut r, config.vocab_size, dim, q)?;
         let mut layers = Vec::with_capacity(config.n_layers);
         for _ in 0..config.n_layers {
+            expect_f32_vec(&mut remaining, dim)?;
             let attn_norm = read_f32_vec(&mut r, dim)?;
+            expect_matrix(&mut remaining, dim, dim)?;
             let wq = WeightMatrix::read_from(&mut r, dim, dim, q)?;
+            expect_matrix(&mut remaining, kv_dim, dim)?;
             let wk = WeightMatrix::read_from(&mut r, kv_dim, dim, q)?;
+            expect_matrix(&mut remaining, kv_dim, dim)?;
             let wv = WeightMatrix::read_from(&mut r, kv_dim, dim, q)?;
+            expect_matrix(&mut remaining, dim, dim)?;
             let wo = WeightMatrix::read_from(&mut r, dim, dim, q)?;
+            expect_f32_vec(&mut remaining, dim)?;
             let ffn_norm = read_f32_vec(&mut r, dim)?;
+            expect_matrix(&mut remaining, hidden, dim)?;
             let w_gate = WeightMatrix::read_from(&mut r, hidden, dim, q)?;
+            expect_matrix(&mut remaining, hidden, dim)?;
             let w_up = WeightMatrix::read_from(&mut r, hidden, dim, q)?;
+            expect_matrix(&mut remaining, dim, hidden)?;
             let w_down = WeightMatrix::read_from(&mut r, dim, hidden, q)?;
             layers.push(LayerWeights {
                 attn_norm,
@@ -217,10 +298,12 @@ impl Transformer {
                 w_down,
             });
         }
+        expect_f32_vec(&mut remaining, dim)?;
         let final_norm = read_f32_vec(&mut r, dim)?;
         let lm_head = if config.tied_embeddings {
             None
         } else {
+            expect_matrix(&mut remaining, config.vocab_size, dim)?;
             Some(WeightMatrix::read_from(&mut r, config.vocab_size, dim, q)?)
         };
 
@@ -242,14 +325,17 @@ impl Transformer {
             QuantType::Q6_K => 0.8203125,
         };
         let weight_bytes = (self.config.param_count() as f64) * bytes_per_weight;
-        let kv_bytes = (2 * self.config.n_layers * self.config.max_seq_len * self.config.kv_dim()) as f64
+        let kv_bytes = (2.0 * self.config.n_layers as f64 * self.config.max_seq_len as f64 * self.config.kv_dim() as f64)
             * (1.0 + 4.0 / 32.0);
         (weight_bytes + kv_bytes) / (1024.0 * 1024.0)
     }
 }
 
 fn read_f32_vec<R: Read>(r: &mut R, len: usize) -> io::Result<Vec<f32>> {
-    let mut raw = vec![0u8; len * 4];
+    let byte_len = len
+        .checked_mul(4)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "f32 vec size overflow"))?;
+    let mut raw = vec![0u8; byte_len];
     r.read_exact(&mut raw)?;
     Ok(raw
         .chunks_exact(4)
@@ -257,30 +343,34 @@ fn read_f32_vec<R: Read>(r: &mut R, len: usize) -> io::Result<Vec<f32>> {
         .collect())
 }
 
-fn quantize_q8_cache(src: &[f32], dst: &mut [i8], scales: &mut [f32], offset: usize) {
+fn quantize_q8_cache(
+    src: &[f32],
+    dst: &mut [i8],
+    scales: &mut [f32],
+    val_offset: usize,
+    scale_offset: usize,
+) {
     for (block_index, block) in src.chunks(32).enumerate() {
         let mut max_abs = 0.0f32;
         for &v in block {
             max_abs = max_abs.max(v.abs());
         }
         let scale = if max_abs > 0.0 { max_abs / 127.0 } else { 1.0 };
-        let cache_block = offset / 32 + block_index;
+        let cache_block = scale_offset + block_index;
         if cache_block < scales.len() {
             scales[cache_block] = scale;
         }
         for (i, &v) in block.iter().enumerate() {
-            let index = offset + block_index * 32 + i;
+            let index = val_offset + block_index * 32 + i;
             if index < dst.len() {
                 dst[index] = (v / scale).round().clamp(-127.0, 127.0) as i8;
             }
         }
-
     }
 }
 
-fn dequant_q8_cache(cache: &[i8], scales: &[f32], index: usize) -> f32 {
-    let block = index / 32;
-    let scale = scales.get(block).copied().unwrap_or(1.0);
+fn dequant_q8_cache(cache: &[i8], scales: &[f32], index: usize, scale_block: usize) -> f32 {
+    let scale = scales.get(scale_block).copied().unwrap_or(1.0);
     cache.get(index).map(|&v| v as f32 * scale).unwrap_or(0.0)
 }
 
@@ -299,4 +389,63 @@ fn dispatch_one(
         }
     }
     matrix.matvec(input, output, threads);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tokenizer::BpeTokenizer;
+    use std::path::Path;
+
+    #[test]
+    fn bundled_micro_oryn_model_loads_and_runs_forward() {
+        let model_path = Path::new("../app/src/main/assets/oryon_micro_q8.bin");
+        let tok_path = Path::new("../app/src/main/assets/tokenizer.bin");
+        if !model_path.exists() || !tok_path.exists() {
+            return;
+        }
+        let model = Transformer::load_oryn_with_cap(model_path, 256).expect("micro model loads");
+        let tok = BpeTokenizer::load(tok_path).expect("tokenizer loads");
+        tok.validate_for_vocab_size(model.config.vocab_size)
+            .expect("vocab aligns with model");
+        let mut state = RunState::try_new(&model.config).expect("RunState allocates");
+        let ids = tok.encode("hello", model.config.add_bos);
+        assert!(!ids.is_empty());
+        let mut gpu_exec = false;
+        for (pos, &id) in ids.iter().enumerate() {
+            model.forward(id as usize, pos, &mut state, 1, None, &mut gpu_exec);
+        }
+        assert!(state.logits.iter().all(|v| v.is_finite()));
+        // OOB token id must not panic
+        model.forward(usize::MAX / 2, 0, &mut state, 1, None, &mut gpu_exec);
+    }
+
+    #[test]
+    fn kv_cache_scale_blocks_do_not_overlap_when_kv_dim_not_mult_32() {
+        let cfg = ModelConfig {
+            quant_type: QuantType::F32,
+            vocab_size: 8,
+            dim: 8,
+            hidden_dim: 8,
+            n_layers: 1,
+            n_heads: 2,
+            n_kv_heads: 1, // kv_dim = 4 (< 32)
+            max_seq_len: 4,
+            rope_theta: 10000.0,
+            rms_eps: 1e-5,
+            tied_embeddings: true,
+            add_bos: false,
+        };
+        let mut st = RunState::try_new(&cfg).unwrap();
+        let kv0 = [127.0f32, 0.0, 0.0, 0.0];
+        let kv1 = [1.0f32, 0.0, 0.0, 0.0];
+        let kv_dim = cfg.kv_dim();
+        let blocks_per_pos = kv_dim.div_ceil(32);
+        quantize_q8_cache(&kv0, &mut st.key_cache, &mut st.key_cache_scales, 0, 0);
+        quantize_q8_cache(&kv1, &mut st.key_cache, &mut st.key_cache_scales, kv_dim, blocks_per_pos);
+        let d0 = dequant_q8_cache(&st.key_cache, &st.key_cache_scales, 0, 0);
+        let d1 = dequant_q8_cache(&st.key_cache, &st.key_cache_scales, kv_dim, blocks_per_pos);
+        assert!((d0 - 127.0).abs() < 1e-2, "pos 0 clobbered: got {}", d0);
+        assert!((d1 - 1.0).abs() < 1e-2, "pos 1 wrong: got {}", d1);
+    }
 }

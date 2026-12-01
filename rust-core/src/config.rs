@@ -4,7 +4,16 @@ pub const MAGIC: &[u8; 4] = b"ORYN";
 pub const VERSION: u32 = 1;
 pub const HEADER_SIZE: usize = 64;
 
+pub const MAX_VOCAB_SIZE: usize = 2_000_000;
+pub const MAX_DIM: usize = 65_536;
+pub const MAX_HIDDEN_DIM: usize = 262_144;
+pub const MAX_LAYERS: usize = 256;
+pub const MAX_SEQ_LEN: usize = 131_072;
+/// Cap pre-allocated RunState activation + KV-cache memory at 4 GiB to stay inside SM8750's 12 GB RAM budget.
+pub const MAX_RUNSTATE_BYTES: usize = 4 * 1024 * 1024 * 1024;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(non_camel_case_types)]
 #[repr(u32)]
 pub enum QuantType {
     F32 = 0,
@@ -66,10 +75,26 @@ impl ModelConfig {
     }
 
     pub fn validate(&self) -> io::Result<()> {
-        if self.dim == 0 || self.n_heads == 0 || self.n_kv_heads == 0 {
+        if self.vocab_size == 0 || self.vocab_size > MAX_VOCAB_SIZE {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                "Model dimensions and head counts must be > 0",
+                "Invalid vocabulary size",
+            ));
+        }
+        if self.dim == 0
+            || self.dim > MAX_DIM
+            || self.hidden_dim == 0
+            || self.hidden_dim > MAX_HIDDEN_DIM
+            || self.n_layers == 0
+            || self.n_layers > MAX_LAYERS
+            || self.n_heads == 0
+            || self.n_kv_heads == 0
+            || self.max_seq_len == 0
+            || self.max_seq_len > MAX_SEQ_LEN
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Model dimensions, layer counts, head counts, or context length out of bounds",
             ));
         }
         if self.dim % self.n_heads != 0 || self.n_heads % self.n_kv_heads != 0 {
@@ -78,13 +103,73 @@ impl ModelConfig {
                 "Invalid GQA head configuration",
             ));
         }
-        if self.quant_type != QuantType::F32 && (self.dim % 32 != 0 || self.hidden_dim % 32 != 0) {
+        let head_dim = self.head_dim();
+        if head_dim < 2 || head_dim % 2 != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "head_dim must be an even integer >= 2 for RoPE",
+            ));
+        }
+        if !self.rope_theta.is_finite() || self.rope_theta <= 0.0
+            || !self.rms_eps.is_finite() || self.rms_eps <= 0.0
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "rope_theta and rms_eps must be finite positive numbers",
+            ));
+        }
+        if self.quant_type != QuantType::F32
+            && (self.dim % 32 != 0 || self.hidden_dim % 32 != 0)
+        {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "Quantized models require dim and hidden_dim to be multiples of 32",
             ));
         }
+        self.checked_runstate_bytes()?;
         Ok(())
+    }
+
+    pub fn checked_runstate_bytes(&self) -> io::Result<usize> {
+        let kv_dim = self.kv_dim();
+        let kv_elems = self
+            .n_layers
+            .checked_mul(self.max_seq_len)
+            .and_then(|v| v.checked_mul(kv_dim))
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "KV cache size overflow"))?;
+        let kv_blocks_per_pos = kv_dim.div_ceil(32);
+        let scale_elems = self
+            .n_layers
+            .checked_mul(self.max_seq_len)
+            .and_then(|v| v.checked_mul(kv_blocks_per_pos))
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "KV scale size overflow"))?;
+        let att_elems = self
+            .n_heads
+            .checked_mul(self.max_seq_len)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Attention buffer size overflow"))?;
+        let f32_elems = self
+            .dim
+            .saturating_mul(4)
+            .checked_add(kv_dim.saturating_mul(2))
+            .and_then(|v| v.checked_add(att_elems))
+            .and_then(|v| v.checked_add(self.hidden_dim.saturating_mul(2)))
+            .and_then(|v| v.checked_add(self.vocab_size))
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "RunState size overflow"))?;
+        let kv_bytes = kv_elems
+            .checked_mul(2)
+            .and_then(|v| v.checked_add(scale_elems.checked_mul(8)?))
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "KV cache byte overflow"))?;
+        let total = f32_elems
+            .checked_mul(4)
+            .and_then(|v| v.checked_add(kv_bytes))
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "RunState byte overflow"))?;
+        if total > MAX_RUNSTATE_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Model RunState memory requirement exceeds 4 GiB safety budget",
+            ));
+        }
+        Ok(total)
     }
 
     pub fn read_from<R: Read>(r: &mut R) -> io::Result<Self> {
@@ -122,17 +207,69 @@ impl ModelConfig {
     }
 
     pub fn param_count(&self) -> usize {
-        let emb = self.vocab_size * self.dim;
-        let per_layer = self.dim
-            + self.dim * self.dim
-            + self.kv_dim() * self.dim
-            + self.kv_dim() * self.dim
-            + self.dim * self.dim
-            + self.dim
-            + self.hidden_dim * self.dim
-            + self.hidden_dim * self.dim
-            + self.dim * self.hidden_dim;
+        let emb = self.vocab_size.saturating_mul(self.dim);
+        let d2 = self.dim.saturating_mul(self.dim);
+        let kvd = self.kv_dim().saturating_mul(self.dim);
+        let hd = self.hidden_dim.saturating_mul(self.dim);
+        let per_layer = self
+            .dim
+            .saturating_add(d2)
+            .saturating_add(kvd)
+            .saturating_add(kvd)
+            .saturating_add(d2)
+            .saturating_add(self.dim)
+            .saturating_add(hd)
+            .saturating_add(hd)
+            .saturating_add(hd);
         let lm_head = if self.tied_embeddings { 0 } else { emb };
-        emb + self.n_layers * per_layer + self.dim + lm_head
+        emb.saturating_add(self.n_layers.saturating_mul(per_layer))
+            .saturating_add(self.dim)
+            .saturating_add(lm_head)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn valid_base() -> ModelConfig {
+        ModelConfig {
+            quant_type: QuantType::Q8_0,
+            vocab_size: 384,
+            dim: 64,
+            hidden_dim: 128,
+            n_layers: 2,
+            n_heads: 4,
+            n_kv_heads: 2,
+            max_seq_len: 256,
+            rope_theta: 10000.0,
+            rms_eps: 1e-5,
+            tied_embeddings: true,
+            add_bos: false,
+        }
+    }
+
+    #[test]
+    fn validate_rejects_zero_vocab_bad_floats_and_oom_seq() {
+        let mut c = valid_base();
+        c.vocab_size = 0;
+        assert!(c.validate().is_err());
+
+        c = valid_base();
+        c.rms_eps = f32::NAN;
+        assert!(c.validate().is_err());
+
+        c = valid_base();
+        c.rope_theta = 0.0;
+        assert!(c.validate().is_err());
+
+        c = valid_base();
+        c.n_layers = 64;
+        c.dim = 4096;
+        c.n_heads = 32;
+        c.n_kv_heads = 32;
+        c.hidden_dim = 8192;
+        c.max_seq_len = 131072; // Exceeds 4 GiB RunState budget
+        assert!(c.validate().is_err());
     }
 }
