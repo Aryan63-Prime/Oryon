@@ -38,6 +38,7 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -58,45 +59,42 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.oryon.ai.R
+import com.oryon.ai.agent.VerifiedChangeRecord
+import com.oryon.ai.agent.undoActionLabel
+import com.oryon.ai.ui.components.ChatSession
+import com.oryon.ai.ui.components.SessionStatus
 import com.oryon.ai.ui.theme.LocalOryonComfort
 import com.oryon.ai.ui.theme.OryonColors
 import com.oryon.ai.ui.theme.OryonComfortState
 import com.oryon.ai.ui.theme.oryonGlassSurface
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import kotlin.math.roundToInt
-
-enum class ActivityReceiptStatus {
-    COMPLETED,
-    INTERRUPTED,
-    CANCELLED,
-}
-
-data class ActivityReceipt(
-    val id: String,
-    val title: String,
-    val timeLabel: String,
-    val status: ActivityReceiptStatus,
-    val summary: String,
-    val telemetry: String,
-)
 
 private enum class ActivityFilter(val label: String) {
     ALL("All"),
     COMPLETED("Completed"),
-    NEEDS_ATTENTION("Needs attention"),
+    NEEDS_ATTENTION("Paused"),
 }
 
 /**
- * Screen 15 · Activity history (`21:902`) displaying real on-device session receipts,
- * live filter pills, inline search, Comfort & access link, and Clear local history.
+ * Screen 15 · Activity & Chat History displaying persisted [ChatSession] threads
+ * with filter pills, inline search, New Chat (+), individual deletion, and Clear local history.
  */
 @Composable
 fun ActivityHistoryScreen(
-    receipts: List<ActivityReceipt>,
+    sessions: List<ChatSession>,
+    activeSessionId: String,
     canClear: Boolean,
+    canNewChat: Boolean,
     accentColor: Color,
     onBack: () -> Unit,
+    onNewChat: () -> Unit,
     onOpenComfortAccess: () -> Unit,
-    onSelectReceipt: (ActivityReceipt) -> Unit,
+    onSelectSession: (ChatSession) -> Unit,
+    onDeleteSession: (String) -> Unit,
+    onUndoSessionChange: (String, VerifiedChangeRecord) -> Unit,
     onClearHistory: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -105,19 +103,22 @@ fun ActivityHistoryScreen(
     var searchOpen by remember { mutableStateOf(false) }
     var searchQuery by remember { mutableStateOf("") }
 
-    val filtered = remember(receipts, filter, searchQuery) {
-        receipts.filter { item ->
-            val matchesFilter = when (filter) {
-                ActivityFilter.ALL -> true
-                ActivityFilter.COMPLETED -> item.status == ActivityReceiptStatus.COMPLETED
-                ActivityFilter.NEEDS_ATTENTION -> item.status != ActivityReceiptStatus.COMPLETED
+    val filtered by remember(sessions, filter, searchQuery) {
+        derivedStateOf {
+            sessions.filter { session ->
+                val matchesFilter = when (filter) {
+                    ActivityFilter.ALL -> true
+                    ActivityFilter.COMPLETED -> session.status == SessionStatus.COMPLETED
+                    ActivityFilter.NEEDS_ATTENTION -> session.status != SessionStatus.COMPLETED
+                }
+                val q = searchQuery.trim()
+                val matchesQuery = q.isEmpty() ||
+                    session.title.contains(q, ignoreCase = true) ||
+                    session.modelName.contains(q, ignoreCase = true) ||
+                    session.acceleratorName.contains(q, ignoreCase = true) ||
+                    session.messages.any { it.text.contains(q, ignoreCase = true) }
+                matchesFilter && matchesQuery
             }
-            val q = searchQuery.trim()
-            val matchesQuery = q.isEmpty() ||
-                item.title.contains(q, ignoreCase = true) ||
-                item.summary.contains(q, ignoreCase = true) ||
-                item.telemetry.contains(q, ignoreCase = true)
-            matchesFilter && matchesQuery
         }
     }
 
@@ -156,6 +157,29 @@ fun ActivityHistoryScreen(
                 fontWeight = FontWeight.Medium,
                 modifier = Modifier.weight(1f),
             )
+
+            // New Chat (+) action
+            Box(
+                modifier = Modifier
+                    .size(44.dp)
+                    .alpha(if (canNewChat) 1f else 0.45f)
+                    .oryonGlassSurface(
+                        shape = CircleShape,
+                        reduceTransparency = comfort.reduceTransparency,
+                        fillAlpha = 0.08f,
+                        borderAlpha = 0.24f,
+                    )
+                    .clickable(enabled = canNewChat, onClick = onNewChat),
+                contentAlignment = Alignment.Center,
+            ) {
+                Image(
+                    painter = painterResource(id = R.drawable.ic_oryon_plus),
+                    contentDescription = "New chat",
+                    colorFilter = ColorFilter.tint(accentColor),
+                    modifier = Modifier.size(19.dp),
+                )
+            }
+            Spacer(modifier = Modifier.width(8.dp))
 
             // Comfort & access quick entry button
             Box(
@@ -335,10 +359,10 @@ fun ActivityHistoryScreen(
                         )
                         Spacer(modifier = Modifier.height(10.dp))
                         Text(
-                            text = if (receipts.isEmpty()) {
-                                "No local runs recorded yet.\nSend a prompt to start an offline log."
+                            text = if (sessions.isEmpty()) {
+                                "No local chats recorded yet.\nSend a prompt to start an offline thread."
                             } else {
-                                "No matching local activity."
+                                "No matching local chat sessions."
                             },
                             color = OryonColors.Secondary,
                             fontSize = 14.sp,
@@ -353,11 +377,14 @@ fun ActivityHistoryScreen(
                     verticalArrangement = Arrangement.spacedBy(12.dp),
                     contentPadding = PaddingValues(bottom = 12.dp),
                 ) {
-                    items(filtered, key = { it.id }) { item ->
-                        ActivityReceiptCard(
-                            receipt = item,
+                    items(filtered, key = { it.id }) { session ->
+                        ChatSessionCard(
+                            session = session,
+                            isActiveSession = session.id == activeSessionId,
                             accentColor = accentColor,
-                            onClick = { onSelectReceipt(item) },
+                            onOpen = { onSelectSession(session) },
+                            onDelete = { onDeleteSession(session.id) },
+                            onUndoChange = { change -> onUndoSessionChange(session.id, change) },
                         )
                     }
                 }
@@ -366,7 +393,7 @@ fun ActivityHistoryScreen(
             Spacer(modifier = Modifier.height(12.dp))
 
             Text(
-                text = "Receipts stay local. Clearing history removes saved logs and resets the active conversation.",
+                text = "Chats stay on device. Tap any thread to continue or clear local history.",
                 color = OryonColors.Secondary,
                 fontSize = 12.sp,
                 lineHeight = 18.sp,
@@ -379,16 +406,22 @@ fun ActivityHistoryScreen(
                     .fillMaxWidth()
                     .padding(bottom = 16.dp)
                     .height(52.dp)
-                    .alpha(if (canClear) 1f else 0.45f)
+                    .alpha(if (canClear) 1f else 0.38f)
                     .clip(RoundedCornerShape(26.dp))
-                    .background(OryonColors.Card)
-                    .border(BorderStroke(1.dp, OryonColors.BorderSubtle), RoundedCornerShape(26.dp))
+                    .background(if (canClear) OryonColors.GlassControl else OryonColors.Card)
+                    .border(
+                        BorderStroke(
+                            1.dp,
+                            if (canClear) OryonColors.BorderGlassSoft else OryonColors.BorderSubtle,
+                        ),
+                        RoundedCornerShape(26.dp),
+                    )
                     .clickable(enabled = canClear, onClick = onClearHistory),
                 contentAlignment = Alignment.Center,
             ) {
                 Text(
                     text = "Clear local history",
-                    color = OryonColors.Secondary,
+                    color = if (canClear) OryonColors.Primary else OryonColors.Muted,
                     fontSize = 14.sp,
                     fontWeight = FontWeight.Medium,
                 )
@@ -398,20 +431,33 @@ fun ActivityHistoryScreen(
 }
 
 @Composable
-private fun ActivityReceiptCard(
-    receipt: ActivityReceipt,
+private fun ChatSessionCard(
+    session: ChatSession,
+    isActiveSession: Boolean,
     accentColor: Color,
-    onClick: () -> Unit,
+    onOpen: () -> Unit,
+    onDelete: () -> Unit,
+    onUndoChange: (VerifiedChangeRecord) -> Unit,
 ) {
-    val iconRes = when (receipt.status) {
-        ActivityReceiptStatus.COMPLETED -> R.drawable.ic_oryon_check
-        ActivityReceiptStatus.INTERRUPTED -> R.drawable.ic_oryon_pause
-        ActivityReceiptStatus.CANCELLED -> R.drawable.ic_oryon_cancel_x
+    val iconRes = when (session.status) {
+        SessionStatus.COMPLETED -> R.drawable.ic_oryon_check
+        SessionStatus.PAUSED -> R.drawable.ic_oryon_pause
+        SessionStatus.ERROR -> R.drawable.ic_oryon_cancel_x
     }
-    val statusWord = when (receipt.status) {
-        ActivityReceiptStatus.COMPLETED -> "Completed"
-        ActivityReceiptStatus.INTERRUPTED -> "Interrupted"
-        ActivityReceiptStatus.CANCELLED -> "Error"
+    val msgCount = session.messages.size
+    val countLabel = if (msgCount == 1) "1 message" else "$msgCount messages"
+    val timeLabel = remember(session.updatedAtMs) {
+        SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(session.updatedAtMs))
+    }
+    val preview = remember(session.messages) {
+        session.messages.lastOrNull { it.text.isNotBlank() }?.text
+            ?.replace('\n', ' ')
+            ?.trim()
+            ?.take(160)
+            .orEmpty()
+    }
+    val changes = remember(session.messages) {
+        session.messages.flatMap { it.verifiedChanges }
     }
 
     Column(
@@ -419,9 +465,15 @@ private fun ActivityReceiptCard(
             .fillMaxWidth()
             .clip(RoundedCornerShape(22.dp))
             .background(OryonColors.Card)
-            .border(BorderStroke(1.dp, OryonColors.BorderSubtle), RoundedCornerShape(22.dp))
-            .clickable(onClick = onClick)
-            .padding(horizontal = 17.dp, vertical = 16.dp),
+            .border(
+                BorderStroke(
+                    1.dp,
+                    if (isActiveSession) accentColor.copy(alpha = 0.40f) else OryonColors.BorderSubtle,
+                ),
+                RoundedCornerShape(22.dp),
+            )
+            .clickable(onClick = onOpen)
+            .padding(start = 17.dp, end = 12.dp, top = 16.dp, bottom = 16.dp),
     ) {
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -429,8 +481,8 @@ private fun ActivityReceiptCard(
         ) {
             Image(
                 painter = painterResource(id = iconRes),
-                contentDescription = statusWord,
-                colorFilter = if (receipt.status == ActivityReceiptStatus.INTERRUPTED) {
+                contentDescription = session.status.name,
+                colorFilter = if (session.status == SessionStatus.PAUSED) {
                     ColorFilter.tint(accentColor)
                 } else {
                     null
@@ -442,7 +494,7 @@ private fun ActivityReceiptCard(
             Spacer(modifier = Modifier.width(12.dp))
             Column(modifier = Modifier.weight(1f)) {
                 Text(
-                    text = receipt.title,
+                    text = session.title,
                     color = OryonColors.Primary,
                     fontSize = 16.sp,
                     fontWeight = FontWeight.Medium,
@@ -451,36 +503,128 @@ private fun ActivityReceiptCard(
                 )
                 Spacer(modifier = Modifier.height(3.dp))
                 Text(
-                    text = "$statusWord · ${receipt.timeLabel}",
-                    color = OryonColors.Secondary,
+                    text = if (isActiveSession) "$countLabel · $timeLabel · Active" else "$countLabel · $timeLabel",
+                    color = if (isActiveSession) accentColor else OryonColors.Secondary,
                     fontSize = 12.sp,
                 )
             }
-            Spacer(modifier = Modifier.width(8.dp))
-            Image(
-                painter = painterResource(id = R.drawable.ic_oryon_chevron_right),
-                contentDescription = "Inspect",
-                modifier = Modifier.size(18.dp),
+            Box(
+                modifier = Modifier
+                    .size(36.dp)
+                    .clip(CircleShape)
+                    .clickable(onClick = onDelete),
+                contentAlignment = Alignment.Center,
+            ) {
+                Image(
+                    painter = painterResource(id = R.drawable.ic_oryon_remove_sm),
+                    contentDescription = "Delete chat session",
+                    colorFilter = ColorFilter.tint(OryonColors.Muted),
+                    modifier = Modifier.size(14.dp),
+                )
+            }
+            Box(
+                modifier = Modifier
+                    .size(36.dp)
+                    .clip(CircleShape)
+                    .clickable(onClick = onOpen),
+                contentAlignment = Alignment.Center,
+            ) {
+                Image(
+                    painter = painterResource(id = R.drawable.ic_oryon_chevron_right),
+                    contentDescription = "Open chat session",
+                    modifier = Modifier.size(18.dp),
+                )
+            }
+        }
+        if (preview.isNotEmpty()) {
+            Spacer(modifier = Modifier.height(10.dp))
+            Text(
+                text = preview,
+                color = OryonColors.Secondary,
+                fontSize = 13.5.sp,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
             )
         }
-        Spacer(modifier = Modifier.height(12.dp))
-        Text(
-            text = receipt.summary,
-            color = OryonColors.Secondary,
-            fontSize = 13.5.sp,
-            maxLines = 2,
-            overflow = TextOverflow.Ellipsis,
-        )
-        if (receipt.telemetry.isNotBlank()) {
+        val badgeText = listOf(session.modelName, session.acceleratorName)
+            .filter { it.isNotBlank() }
+            .joinToString(" · ")
+        if (badgeText.isNotEmpty()) {
             Spacer(modifier = Modifier.height(6.dp))
             Text(
-                text = receipt.telemetry,
+                text = badgeText,
                 color = OryonColors.Muted,
                 fontSize = 11.sp,
                 fontFamily = FontFamily.Monospace,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
+        }
+        if (changes.isNotEmpty()) {
+            Spacer(modifier = Modifier.height(10.dp))
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(OryonColors.GlassInset)
+                    .border(BorderStroke(1.dp, OryonColors.BorderSubtle), RoundedCornerShape(14.dp))
+                    .padding(horizontal = 11.dp, vertical = 9.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                changes.forEach { change ->
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = change.title,
+                                color = OryonColors.Primary,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Medium,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Text(
+                                text = change.statusNote,
+                                color = if (change.undone) OryonColors.Muted else accentColor,
+                                fontSize = 10.5.sp,
+                                fontFamily = FontFamily.Monospace,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        if (change.canUndo && !change.undone) {
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(OryonColors.Card)
+                                    .border(
+                                        BorderStroke(1.dp, accentColor.copy(alpha = 0.45f)),
+                                        RoundedCornerShape(12.dp),
+                                    )
+                                    .clickable { onUndoChange(change) }
+                                    .padding(horizontal = 10.dp, vertical = 5.dp),
+                            ) {
+                                Text(
+                                    text = change.undoActionLabel(),
+                                    color = OryonColors.Primary,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Medium,
+                                )
+                            }
+                        } else if (change.undone) {
+                            Text(
+                                text = "Undone",
+                                color = OryonColors.Muted,
+                                fontSize = 10.5.sp,
+                                fontFamily = FontFamily.Monospace,
+                            )
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -492,9 +636,12 @@ private fun ActivityReceiptCard(
 @Composable
 fun ComfortAndAccessScreen(
     comfortState: OryonComfortState,
+    accessibilityEnabled: Boolean,
+    accentColor: Color,
     onToggleReduceMotion: (Boolean) -> Unit,
     onToggleReduceTransparency: (Boolean) -> Unit,
     onOpenAndroidDisplaySettings: () -> Unit,
+    onOpenAccessibilityOnboarding: () -> Unit,
     onRestoreDefaults: () -> Unit,
     onBack: () -> Unit,
     modifier: Modifier = Modifier,
@@ -675,6 +822,53 @@ fun ComfortAndAccessScreen(
                 )
             }
 
+            Spacer(modifier = Modifier.height(14.dp))
+
+            // Screen Assistant (Accessibility) status card
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(24.dp))
+                    .background(OryonColors.Card)
+                    .border(BorderStroke(1.dp, OryonColors.BorderSubtle), RoundedCornerShape(24.dp))
+                    .clickable(onClick = onOpenAccessibilityOnboarding)
+                    .padding(horizontal = 19.dp, vertical = 16.dp),
+                verticalAlignment = Alignment.Top,
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Screen Assistant",
+                        color = OryonColors.Primary,
+                        fontSize = 16.sp,
+                        fontWeight = FontWeight.Medium,
+                    )
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Text(
+                        text = if (accessibilityEnabled) {
+                            "Active · Reads visible controls locally on demand."
+                        } else {
+                            "Disabled · Allow local screen context when asked."
+                        },
+                        color = if (accessibilityEnabled) accentColor else OryonColors.Secondary,
+                        fontSize = 14.sp,
+                    )
+                    Spacer(modifier = Modifier.height(10.dp))
+                    Text(
+                        text = if (accessibilityEnabled) "Review or manage access" else "Enable Screen Assistant",
+                        color = OryonColors.Primary,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.Medium,
+                    )
+                }
+                Image(
+                    painter = painterResource(id = R.drawable.ic_oryon_chevron_right),
+                    contentDescription = "Manage Screen Assistant",
+                    modifier = Modifier
+                        .padding(top = 4.dp)
+                        .size(20.dp),
+                )
+            }
+
             Spacer(modifier = Modifier.height(22.dp))
 
             Text(
@@ -717,6 +911,7 @@ fun OryonComfortSwitch(
     checked: Boolean,
     onCheckedChange: (Boolean) -> Unit,
     modifier: Modifier = Modifier,
+    enabled: Boolean = true,
 ) {
     val comfort = LocalOryonComfort.current
     val animMs = if (comfort.reduceMotion) 0 else 180
@@ -734,6 +929,7 @@ fun OryonComfortSwitch(
 
     Box(
         modifier = modifier
+            .alpha(if (enabled) 1f else 0.40f)
             .size(width = 62.dp, height = 32.dp)
             .clip(RoundedCornerShape(16.dp))
             .background(trackColor)
@@ -741,7 +937,7 @@ fun OryonComfortSwitch(
                 BorderStroke(1.dp, if (checked) OryonColors.AccentAmber else OryonColors.BorderGlassSoft),
                 RoundedCornerShape(16.dp),
             )
-            .clickable { onCheckedChange(!checked) },
+            .clickable(enabled = enabled) { onCheckedChange(!checked) },
         contentAlignment = Alignment.CenterStart,
     ) {
         if (checked) {

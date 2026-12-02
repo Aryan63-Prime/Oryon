@@ -185,6 +185,7 @@ fun OryonTopBar(
     accentColor: Color,
     isBusy: Boolean,
     onOpenSiliconControls: () -> Unit,
+    onNewChat: () -> Unit,
     onOpenActivityHistory: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -210,7 +211,7 @@ fun OryonTopBar(
         modifier = modifier
             .fillMaxWidth()
             .height(56.dp)
-            .padding(horizontal = 20.dp),
+            .padding(horizontal = 16.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -236,7 +237,7 @@ fun OryonTopBar(
         Box(
             modifier = Modifier
                 .weight(1f)
-                .widthIn(min = 140.dp)
+                .widthIn(min = 104.dp)
                 .height(48.dp)
                 .oryonGlassSurface(
                     shape = RoundedCornerShape(24.dp),
@@ -277,12 +278,35 @@ fun OryonTopBar(
             }
         }
 
-        Spacer(modifier = Modifier.width(10.dp))
+        Spacer(modifier = Modifier.width(8.dp))
 
-        // Top-right Activity History button (48dp circle, Figma uniform pattern)
+        // Top-right New Chat (+) button (44dp circle)
         Box(
             modifier = Modifier
-                .size(48.dp)
+                .size(44.dp)
+                .oryonGlassSurface(
+                    shape = CircleShape,
+                    reduceTransparency = comfort.reduceTransparency,
+                    fillAlpha = 0.075f,
+                    borderAlpha = 0.30f,
+                )
+                .clickable(enabled = !isBusy, onClick = onNewChat),
+            contentAlignment = Alignment.Center,
+        ) {
+            Image(
+                painter = painterResource(id = R.drawable.ic_oryon_plus),
+                contentDescription = "New chat",
+                colorFilter = ColorFilter.tint(OryonColors.Secondary),
+                modifier = Modifier.size(19.dp),
+            )
+        }
+
+        Spacer(modifier = Modifier.width(8.dp))
+
+        // Top-right Activity History button (44dp circle)
+        Box(
+            modifier = Modifier
+                .size(44.dp)
                 .oryonGlassSurface(
                     shape = CircleShape,
                     reduceTransparency = comfort.reduceTransparency,
@@ -296,7 +320,7 @@ fun OryonTopBar(
                 painter = painterResource(id = R.drawable.ic_oryon_history),
                 contentDescription = "Activity history",
                 colorFilter = ColorFilter.tint(OryonColors.Secondary),
-                modifier = Modifier.size(22.dp),
+                modifier = Modifier.size(20.dp),
             )
         }
     }

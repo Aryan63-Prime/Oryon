@@ -15,6 +15,8 @@ object OryonEngine {
 
     external fun nativeCancelGeneration(handle: Long)
 
+    external fun nativeResetState(handle: Long)
+
     external fun nativeLoadModel(
         modelPath: String,
         tokenizerPath: String,

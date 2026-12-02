@@ -77,15 +77,35 @@ impl Transformer {
     pub fn forward(&self, token: usize, pos: usize, state: &mut RunState, n_threads: usize,
         mut gpu: Option<&mut VulkanGpu>, gpu_executed: &mut bool) {
         let cfg = &self.config;
-        if token >= self.token_embedding.rows() || pos >= cfg.max_seq_len || cfg.dim == 0 || cfg.kv_dim() == 0 {
+        let kv_dim = cfg.kv_dim();
+        let head_dim = if cfg.n_heads > 0 { cfg.dim / cfg.n_heads } else { 0 };
+        let kv_mul = if cfg.n_kv_heads > 0 { cfg.n_heads / cfg.n_kv_heads } else { 0 };
+        if token >= cfg.vocab_size
+            || token >= self.token_embedding.rows()
+            || pos >= cfg.max_seq_len
+            || cfg.vocab_size == 0
+            || cfg.dim == 0
+            || kv_dim == 0
+            || head_dim == 0
+            || kv_mul == 0
+            || self.layers.len() < cfg.n_layers
+            || self.final_norm.len() < cfg.dim
+            || state.x.len() < cfg.dim
+            || state.xb.len() < cfg.dim
+            || state.xb2.len() < cfg.dim
+            || state.q.len() < cfg.dim
+            || state.k.len() < kv_dim
+            || state.v.len() < kv_dim
+            || state.hb.len() < cfg.hidden_dim
+            || state.hb2.len() < cfg.hidden_dim
+            || state.logits.len() < cfg.vocab_size
+            || state.att.len() < cfg.n_heads.saturating_mul(cfg.max_seq_len)
+        {
             state.logits.fill(0.0);
             return;
         }
         let dim = cfg.dim;
-        let kv_dim = cfg.kv_dim();
         let kv_blocks_per_pos = kv_dim.div_ceil(32);
-        let head_dim = cfg.head_dim();
-        let kv_mul = cfg.n_heads / cfg.n_kv_heads;
         let inv_sqrt_hd = 1.0 / (head_dim as f32).sqrt();
 
         self.token_embedding.dequantize_row(token, &mut state.x);
@@ -447,5 +467,23 @@ mod tests {
         let d1 = dequant_q8_cache(&st.key_cache, &st.key_cache_scales, kv_dim, blocks_per_pos);
         assert!((d0 - 127.0).abs() < 1e-2, "pos 0 clobbered: got {}", d0);
         assert!((d1 - 1.0).abs() < 1e-2, "pos 1 wrong: got {}", d1);
+    }
+
+    #[test]
+    fn forward_safely_zeroes_logits_when_token_or_pos_out_of_bounds() {
+        let model_path = Path::new("../app/src/main/assets/oryon_micro_q8.bin");
+        if !model_path.exists() {
+            return;
+        }
+        let model = Transformer::load_oryn_with_cap(model_path, 64).expect("micro model loads");
+        let mut st = RunState::try_new(&model.config).expect("RunState allocates");
+        st.logits.fill(1.0);
+        let mut gpu_exec = false;
+        model.forward(model.config.vocab_size, 0, &mut st, 1, None, &mut gpu_exec);
+        assert!(st.logits.iter().all(|&v| v == 0.0));
+
+        st.logits.fill(1.0);
+        model.forward(0, model.config.max_seq_len, &mut st, 1, None, &mut gpu_exec);
+        assert!(st.logits.iter().all(|&v| v == 0.0));
     }
 }

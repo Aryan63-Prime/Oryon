@@ -42,7 +42,9 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -61,11 +63,15 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ColorFilter
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.ProgressBarRangeInfo
 import androidx.compose.ui.semantics.progressBarRangeInfo
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -73,9 +79,11 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.oryon.ai.R
+import com.oryon.ai.agent.PendingPhoneAction
 import com.oryon.ai.ui.components.ChatMessage
 import com.oryon.ai.ui.components.OryonPrimaryPillButton
 import com.oryon.ai.ui.components.OryonSecondaryPillButton
+import com.oryon.ai.ui.screens.OryonComfortSwitch
 import com.oryon.ai.ui.theme.LocalOryonComfort
 import com.oryon.ai.ui.theme.OryonColors
 import com.oryon.ai.ui.theme.OryonMotionTokens
@@ -88,6 +96,8 @@ enum class ActiveModalSheet {
     SILICON_CONTROLS,
     ADD_TO_CHAT,
     VERIFICATION,
+    CONFIRM_PHONE_ACTION,
+    ACCESSIBILITY_ONBOARDING,
 }
 
 data class DeviceTelemetrySnapshot(
@@ -194,11 +204,33 @@ fun SiliconControlsSheetContent(
     modelFormatLabel: String,
     supportedEnginesLabel: String,
     statusText: String,
+    thermalLabel: String,
+    thermalThrottled: Boolean,
     threads: Int,
     threadsEnabled: Boolean,
     onThreadsChange: (Int) -> Unit,
     temperature: Float,
     onTemperatureChange: (Float) -> Unit,
+    systemPrompt: String,
+    onSystemPromptChange: (String) -> Unit,
+    topK: Int,
+    onTopKChange: (Int) -> Unit,
+    topP: Float,
+    onTopPChange: (Float) -> Unit,
+    maxOutputTokens: Int,
+    onMaxOutputTokensChange: (Int) -> Unit,
+    thinkingEnabled: Boolean,
+    supportsThinking: Boolean,
+    onThinkingChange: (Boolean) -> Unit,
+    speculativeDecoding: Boolean,
+    supportsSpeculativeDecoding: Boolean,
+    onSpeculativeDecodingChange: (Boolean) -> Unit,
+    toolsEnabled: Boolean,
+    supportsFunctionCalling: Boolean,
+    onToolsEnabledChange: (Boolean) -> Unit,
+    isLiteRtModel: Boolean,
+    canReloadLastModel: Boolean,
+    onReloadLastModel: () -> Unit,
     telemetry: DeviceTelemetrySnapshot,
     controlsEnabled: Boolean,
     accentColor: Color,
@@ -206,6 +238,7 @@ fun SiliconControlsSheetContent(
     onDismiss: () -> Unit,
 ) {
     val comfort = LocalOryonComfort.current
+    var showAdvancedInference by remember { mutableStateOf(false) }
 
     // Staggered reveal matching Figma 11:523 (60ms), 21:746 (100ms), 11:543 (140ms)
     var revealStage by remember { mutableStateOf(if (comfort.reduceMotion) 3 else 0) }
@@ -327,17 +360,30 @@ fun SiliconControlsSheetContent(
 
             Spacer(modifier = Modifier.height(14.dp))
 
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Image(
-                    painter = painterResource(id = R.drawable.ic_oryon_chip),
-                    contentDescription = null,
-                    modifier = Modifier.size(20.dp),
-                )
-                Spacer(modifier = Modifier.width(10.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Image(
+                        painter = painterResource(id = R.drawable.ic_oryon_chip),
+                        contentDescription = null,
+                        modifier = Modifier.size(20.dp),
+                    )
+                    Spacer(modifier = Modifier.width(10.dp))
+                    Text(
+                        text = "Snapdragon 8 Elite · Hexagon V79",
+                        color = OryonColors.Muted,
+                        fontSize = 11.sp,
+                        fontFamily = FontFamily.Monospace,
+                        fontWeight = FontWeight.Medium,
+                    )
+                }
                 Text(
-                    text = "Snapdragon 8 Elite · Hexagon V79",
-                    color = OryonColors.Muted,
-                    fontSize = 11.sp,
+                    text = thermalLabel,
+                    color = if (thermalThrottled) OryonColors.ErrorRed else accentColor,
+                    fontSize = 10.5.sp,
                     fontFamily = FontFamily.Monospace,
                     fontWeight = FontWeight.Medium,
                 )
@@ -434,11 +480,43 @@ fun SiliconControlsSheetContent(
             }
             Spacer(modifier = Modifier.height(6.dp))
             Text(
-                text = "LPDDR5X · Q8 KV-Cache",
+                text = "LPDDR5X · Dynamic KV-Cache",
                 color = OryonColors.Muted,
                 fontSize = 11.sp,
                 fontFamily = FontFamily.Monospace,
             )
+
+            if (canReloadLastModel) {
+                Spacer(modifier = Modifier.height(12.dp))
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp)
+                        .oryonGlassSurface(
+                            shape = RoundedCornerShape(18.dp),
+                            reduceTransparency = comfort.reduceTransparency,
+                            fillAlpha = 0.085f,
+                            borderAlpha = 0.28f,
+                        )
+                        .clickable(enabled = controlsEnabled, onClick = onReloadLastModel)
+                        .padding(horizontal = 14.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = "Reload cached model",
+                        color = OryonColors.Primary,
+                        fontSize = 13.5.sp,
+                        fontWeight = FontWeight.Medium,
+                    )
+                    Text(
+                        text = "Resume",
+                        color = accentColor,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium,
+                    )
+                }
+            }
 
             Spacer(modifier = Modifier.height(16.dp))
 
@@ -591,8 +669,227 @@ fun SiliconControlsSheetContent(
                 Text("Creative", color = OryonColors.Secondary, fontSize = 11.sp)
             }
 
+            Spacer(modifier = Modifier.height(16.dp))
+
+            // Expandable LiteRT-LM / Runtime ConversationConfig & System Prompt controls
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(20.dp))
+                    .background(OryonColors.Card)
+                    .border(BorderStroke(1.dp, OryonColors.BorderSubtle), RoundedCornerShape(20.dp))
+                    .padding(horizontal = 14.dp, vertical = 12.dp),
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { showAdvancedInference = !showAdvancedInference },
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column {
+                        Text(
+                            text = "Inference & Prompt Controls",
+                            color = OryonColors.Primary,
+                            fontSize = 13.5.sp,
+                            fontWeight = FontWeight.Medium,
+                        )
+                        Text(
+                            text = "Top-K $topK · Top-P ${"%.2f".format(Locale.US, topP)} · Max $maxOutputTokens tok",
+                            color = OryonColors.Muted,
+                            fontSize = 11.sp,
+                            fontFamily = FontFamily.Monospace,
+                        )
+                    }
+                    Image(
+                        painter = painterResource(id = R.drawable.ic_oryon_chevron_down),
+                        contentDescription = if (showAdvancedInference) "Collapse" else "Expand",
+                        modifier = Modifier
+                            .size(16.dp)
+                            .rotate(if (showAdvancedInference) 0f else -90f),
+                    )
+                }
+
+                AnimatedVisibility(visible = showAdvancedInference) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(top = 14.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Text(
+                                text = "System prompt",
+                                color = OryonColors.Primary,
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.Medium,
+                            )
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 52.dp, max = 96.dp)
+                                    .clip(RoundedCornerShape(14.dp))
+                                    .background(OryonColors.GlassInset)
+                                    .border(BorderStroke(1.dp, OryonColors.BorderSubtle), RoundedCornerShape(14.dp))
+                                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                            ) {
+                                if (systemPrompt.isEmpty()) {
+                                    Text(
+                                        text = "Optional instruction (applied cleanly on new chats)...",
+                                        color = OryonColors.Muted,
+                                        fontSize = 12.sp,
+                                    )
+                                }
+                                BasicTextField(
+                                    value = systemPrompt,
+                                    onValueChange = onSystemPromptChange,
+                                    enabled = controlsEnabled,
+                                    textStyle = TextStyle(
+                                        color = OryonColors.Primary,
+                                        fontSize = 12.5.sp,
+                                        lineHeight = 17.sp,
+                                    ),
+                                    cursorBrush = SolidColor(accentColor),
+                                    maxLines = 4,
+                                    modifier = Modifier.fillMaxWidth(),
+                                )
+                            }
+                        }
+
+                        InferenceParamSlider(
+                            title = "Top-K",
+                            valueText = topK.toString(),
+                            value = topK.toFloat(),
+                            valueRange = 1f..100f,
+                            steps = 99,
+                            enabled = controlsEnabled && isLiteRtModel,
+                            onValueChange = { onTopKChange(it.roundToInt().coerceIn(1, 100)) },
+                            caption = if (isLiteRtModel) null else "Applies to .litertlm models",
+                        )
+
+                        InferenceParamSlider(
+                            title = "Top-P",
+                            valueText = "%.2f".format(Locale.US, topP),
+                            value = topP,
+                            valueRange = 0.10f..1.00f,
+                            steps = 18,
+                            enabled = controlsEnabled && isLiteRtModel,
+                            onValueChange = { onTopPChange(((it * 20f).roundToInt() / 20f).coerceIn(0.10f, 1.00f)) },
+                            caption = null,
+                        )
+
+                        InferenceParamSlider(
+                            title = "Max output tokens",
+                            valueText = maxOutputTokens.toString(),
+                            value = maxOutputTokens.toFloat(),
+                            valueRange = 128f..4096f,
+                            steps = 31,
+                            enabled = controlsEnabled,
+                            onValueChange = { onMaxOutputTokensChange(((it / 128f).roundToInt() * 128).coerceIn(128, 4096)) },
+                            caption = if (isLiteRtModel) null else "Rust core caps generation at 1024 tokens",
+                        )
+
+                        InferenceToggleRow(
+                            title = "Thinking mode",
+                            subtitle = if (supportsThinking) {
+                                "Expose model reasoning trace before reply"
+                            } else {
+                                "Unavailable on current model"
+                            },
+                            checked = thinkingEnabled && supportsThinking,
+                            enabled = controlsEnabled && supportsThinking,
+                            onCheckedChange = onThinkingChange,
+                        )
+
+                        InferenceToggleRow(
+                            title = "Speculative decoding",
+                            subtitle = if (supportsSpeculativeDecoding) {
+                                "Enable MTP / draft token acceleration"
+                            } else {
+                                "Unavailable on current model"
+                            },
+                            checked = speculativeDecoding && supportsSpeculativeDecoding,
+                            enabled = controlsEnabled && supportsSpeculativeDecoding,
+                            onCheckedChange = onSpeculativeDecodingChange,
+                        )
+
+                        InferenceToggleRow(
+                            title = "Offline Phone Agent",
+                            subtitle = if (isLiteRtModel && supportsFunctionCalling) {
+                                "Native ToolSet · screen, apps, torch, alarm, DND, SMS & math"
+                            } else {
+                                "Prompt ReAct Agent · screen, apps, torch, alarm, DND, SMS & math"
+                            },
+                            checked = toolsEnabled,
+                            enabled = controlsEnabled,
+                            onCheckedChange = onToolsEnabledChange,
+                        )
+                    }
+                }
+            }
+
             Spacer(modifier = Modifier.height(8.dp))
         }
+    }
+}
+
+@Composable
+private fun InferenceParamSlider(
+    title: String,
+    valueText: String,
+    value: Float,
+    valueRange: ClosedFloatingPointRange<Float>,
+    steps: Int,
+    enabled: Boolean,
+    onValueChange: (Float) -> Unit,
+    caption: String?,
+) {
+    Column(modifier = Modifier.alpha(if (enabled) 1f else 0.55f)) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(title, color = OryonColors.Primary, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+            Text(valueText, color = OryonColors.Primary, fontSize = 13.sp, fontFamily = FontFamily.Monospace)
+        }
+        OryonPrecisionSlider(
+            value = value,
+            valueRange = valueRange,
+            steps = steps,
+            enabled = enabled,
+            onValueChange = onValueChange,
+        )
+        if (!caption.isNullOrBlank()) {
+            Text(caption, color = OryonColors.Muted, fontSize = 10.5.sp)
+        }
+    }
+}
+
+@Composable
+private fun InferenceToggleRow(
+    title: String,
+    subtitle: String,
+    checked: Boolean,
+    enabled: Boolean,
+    onCheckedChange: (Boolean) -> Unit,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .alpha(if (enabled) 1f else 0.55f),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+            Text(title, color = OryonColors.Primary, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+            Text(subtitle, color = OryonColors.Secondary, fontSize = 11.sp, lineHeight = 15.sp)
+        }
+        OryonComfortSwitch(
+            checked = checked,
+            onCheckedChange = onCheckedChange,
+            enabled = enabled,
+        )
     }
 }
 
@@ -687,92 +984,142 @@ fun OryonPrecisionSlider(
 @Composable
 fun AddToChatSheetContent(
     hasMessages: Boolean,
+    supportsVision: Boolean,
+    supportsAudio: Boolean,
+    isRecordingVoice: Boolean,
     onAttachDocument: () -> Unit,
+    onAttachGalleryImage: () -> Unit,
+    onCaptureCameraPhoto: () -> Unit,
+    onToggleVoiceRecording: () -> Unit,
     onLoadModel: () -> Unit,
-    onClearChat: () -> Unit,
+    onNewChat: () -> Unit,
     onDismiss: () -> Unit,
 ) {
     val comfort = LocalOryonComfort.current
 
     OryonSheetContainer {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.Top,
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(max = 620.dp)
+                .verticalScroll(rememberScrollState()),
         ) {
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = "Add to this chat",
-                    color = OryonColors.Primary,
-                    fontSize = 22.sp,
-                    fontWeight = FontWeight.Medium,
-                )
-                Spacer(modifier = Modifier.height(4.dp))
-                Text(
-                    text = "Choose what Oryon can use.",
-                    color = OryonColors.Secondary,
-                    fontSize = 14.sp,
-                )
-            }
-            Box(
-                modifier = Modifier
-                    .size(48.dp)
-                    .oryonGlassSurface(
-                        shape = CircleShape,
-                        reduceTransparency = comfort.reduceTransparency,
-                        fillAlpha = 0.08f,
-                        borderAlpha = 0.20f,
-                    )
-                    .clickable(onClick = onDismiss),
-                contentAlignment = Alignment.Center,
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.Top,
             ) {
-                Image(
-                    painter = painterResource(id = R.drawable.ic_oryon_close),
-                    contentDescription = "Close",
-                    modifier = Modifier.size(20.dp),
-                )
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Add to this chat",
+                        color = OryonColors.Primary,
+                        fontSize = 22.sp,
+                        fontWeight = FontWeight.Medium,
+                    )
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Text(
+                        text = "Choose what Oryon can use.",
+                        color = OryonColors.Secondary,
+                        fontSize = 14.sp,
+                    )
+                }
+                Box(
+                    modifier = Modifier
+                        .size(48.dp)
+                        .oryonGlassSurface(
+                            shape = CircleShape,
+                            reduceTransparency = comfort.reduceTransparency,
+                            fillAlpha = 0.08f,
+                            borderAlpha = 0.20f,
+                        )
+                        .clickable(onClick = onDismiss),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Image(
+                        painter = painterResource(id = R.drawable.ic_oryon_close),
+                        contentDescription = "Close",
+                        modifier = Modifier.size(20.dp),
+                    )
+                }
             }
+
+            Spacer(modifier = Modifier.height(16.dp))
+
+            AddOptionCard(
+                iconRes = R.drawable.ic_oryon_folder,
+                title = "File from device",
+                subtitle = "Text, Markdown, or code. Only selected files.",
+                onClick = {
+                    onDismiss()
+                    onAttachDocument()
+                },
+            )
+            Spacer(modifier = Modifier.height(10.dp))
+            AddOptionCard(
+                iconRes = R.drawable.ic_oryon_image,
+                title = "Image from gallery",
+                subtitle = if (supportsVision) "Attach a local image for vision reasoning." else "Requires a vision-capable .litertlm model.",
+                enabled = supportsVision,
+                onClick = {
+                    onDismiss()
+                    onAttachGalleryImage()
+                },
+            )
+            Spacer(modifier = Modifier.height(10.dp))
+            AddOptionCard(
+                iconRes = R.drawable.ic_oryon_camera,
+                title = "Camera photo",
+                subtitle = if (supportsVision) "Capture a photo directly for on-device analysis." else "Requires a vision-capable .litertlm model.",
+                enabled = supportsVision,
+                onClick = {
+                    onDismiss()
+                    onCaptureCameraPhoto()
+                },
+            )
+            Spacer(modifier = Modifier.height(10.dp))
+            AddOptionCard(
+                iconRes = R.drawable.ic_oryon_mic,
+                title = if (isRecordingVoice) "Stop voice recording" else "Record voice clip",
+                subtitle = when {
+                    isRecordingVoice -> "Finish local 16 kHz capture and attach."
+                    supportsAudio -> "Capture 16 kHz WAV audio directly on device."
+                    else -> "Requires an audio-capable .litertlm model."
+                },
+                enabled = supportsAudio || isRecordingVoice,
+                onClick = {
+                    onDismiss()
+                    onToggleVoiceRecording()
+                },
+            )
+            Spacer(modifier = Modifier.height(10.dp))
+            AddOptionCard(
+                iconRes = R.drawable.ic_oryon_chip,
+                title = "Load local AI model",
+                subtitle = "Select a .litertlm, .gguf, or .bin weights file.",
+                onClick = {
+                    onDismiss()
+                    onLoadModel()
+                },
+            )
+            Spacer(modifier = Modifier.height(10.dp))
+            AddOptionCard(
+                iconRes = R.drawable.ic_oryon_plus,
+                title = "New chat",
+                subtitle = if (hasMessages) "Save current thread to Activity and start fresh." else "Start a fresh offline thread.",
+                onClick = {
+                    onDismiss()
+                    onNewChat()
+                },
+            )
+
+            Spacer(modifier = Modifier.height(16.dp))
+            Text(
+                text = "Only what you choose. Processed on device.",
+                color = OryonColors.Secondary,
+                fontSize = 12.sp,
+            )
+            Spacer(modifier = Modifier.height(6.dp))
         }
-
-        Spacer(modifier = Modifier.height(18.dp))
-
-        AddOptionCard(
-            iconRes = R.drawable.ic_oryon_folder,
-            title = "File from device",
-            subtitle = "Text, Markdown, or code. Only selected files.",
-            onClick = {
-                onDismiss()
-                onAttachDocument()
-            },
-        )
-        Spacer(modifier = Modifier.height(10.dp))
-        AddOptionCard(
-            iconRes = R.drawable.ic_oryon_chip,
-            title = "Load local AI model",
-            subtitle = "Select a .litertlm, .gguf, or .bin weights file.",
-            onClick = {
-                onDismiss()
-                onLoadModel()
-            },
-        )
-        Spacer(modifier = Modifier.height(10.dp))
-        AddOptionCard(
-            iconRes = R.drawable.ic_oryon_cancel_x,
-            title = "Clear conversation",
-            subtitle = if (hasMessages) "Reset current chat messages and KV cache." else "Start with a clean slate.",
-            onClick = {
-                onDismiss()
-                onClearChat()
-            },
-        )
-
-        Spacer(modifier = Modifier.height(16.dp))
-        Text(
-            text = "Only what you choose. Processed on device.",
-            color = OryonColors.Secondary,
-            fontSize = 12.sp,
-        )
-        Spacer(modifier = Modifier.height(6.dp))
     }
 }
 
@@ -781,17 +1128,19 @@ private fun AddOptionCard(
     iconRes: Int,
     title: String,
     subtitle: String,
+    enabled: Boolean = true,
     onClick: () -> Unit,
 ) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .heightIn(min = 76.dp)
+            .alpha(if (enabled) 1f else 0.45f)
+            .heightIn(min = 72.dp)
             .clip(RoundedCornerShape(20.dp))
             .background(OryonColors.Card)
             .border(BorderStroke(1.dp, OryonColors.BorderSubtle), RoundedCornerShape(20.dp))
-            .clickable(onClick = onClick)
-            .padding(horizontal = 16.dp, vertical = 14.dp),
+            .clickable(enabled = enabled, onClick = onClick)
+            .padding(horizontal = 16.dp, vertical = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Image(
@@ -804,13 +1153,13 @@ private fun AddOptionCard(
             Text(
                 text = title,
                 color = OryonColors.Primary,
-                fontSize = 16.sp,
+                fontSize = 15.5.sp,
                 fontWeight = FontWeight.Medium,
             )
             Text(
                 text = subtitle,
                 color = OryonColors.Secondary,
-                fontSize = 13.5.sp,
+                fontSize = 13.sp,
             )
         }
     }
@@ -822,12 +1171,12 @@ private fun AddOptionCard(
 @Composable
 fun VerificationSheetContent(
     message: ChatMessage,
-    modelTitle: String,
-    hardwareBadge: String,
     accentColor: Color,
     onCopyText: (String) -> Unit,
     onDismiss: () -> Unit,
 ) {
+    val resolvedModel = message.modelName?.takeIf { it.isNotBlank() } ?: "Recorded on-device model"
+    val resolvedAccelerator = message.acceleratorName?.takeIf { it.isNotBlank() } ?: "Local accelerator"
     OryonSheetContainer {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Box(
@@ -879,11 +1228,29 @@ fun VerificationSheetContent(
                 fontWeight = FontWeight.Medium,
                 letterSpacing = 1.3.sp,
             )
-            VerifyParamRow("Model", modelTitle)
+            VerifyParamRow("Model", resolvedModel)
             Box(Modifier.fillMaxWidth().height(1.dp).background(OryonColors.BorderSubtle))
-            VerifyParamRow("Accelerator", hardwareBadge)
+            VerifyParamRow("Accelerator", resolvedAccelerator)
             Box(Modifier.fillMaxWidth().height(1.dp).background(OryonColors.BorderSubtle))
             VerifyParamRow("Telemetry", message.stats ?: "Local turn")
+            val bm = message.benchmark
+            if (bm != null) {
+                Box(Modifier.fillMaxWidth().height(1.dp).background(OryonColors.BorderSubtle))
+                VerifyParamRow("Decode speed", "${"%.1f".format(Locale.US, bm.decodeTokPerSec)} tok/s (${bm.decodeTokens} tok)")
+                Box(Modifier.fillMaxWidth().height(1.dp).background(OryonColors.BorderSubtle))
+                VerifyParamRow(
+                    "Prefill & TTFT",
+                    if (bm.prefillTokPerSec > 0.0) {
+                        "${"%.1f".format(Locale.US, bm.prefillTokPerSec)} tok/s (${bm.prefillTokens} tok) · ${bm.ttftMs} ms"
+                    } else {
+                        "${bm.ttftMs} ms TTFT"
+                    },
+                )
+                if (bm.initTimeSec > 0.0) {
+                    Box(Modifier.fillMaxWidth().height(1.dp).background(OryonColors.BorderSubtle))
+                    VerifyParamRow("Engine init", "${"%.2f".format(Locale.US, bm.initTimeSec)} s")
+                }
+            }
             Box(Modifier.fillMaxWidth().height(1.dp).background(OryonColors.BorderSubtle))
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                 Text("Network", color = OryonColors.Secondary, fontSize = 12.sp)
@@ -958,21 +1325,6 @@ fun ModelStatusOverlayView(
     onDismiss: () -> Unit,
 ) {
     val comfort = LocalOryonComfort.current
-    val spinDeg = if (isLoading && !comfort.reduceMotion) {
-        val inf = rememberInfiniteTransition(label = "loadingIconSpin")
-        val d by inf.animateFloat(
-            initialValue = 0f,
-            targetValue = 360f,
-            animationSpec = infiniteRepeatable(
-                animation = tween(durationMillis = 1800, easing = LinearEasing),
-                repeatMode = RepeatMode.Restart,
-            ),
-            label = "loadSpin",
-        )
-        d
-    } else {
-        0f
-    }
 
     Column(
         modifier = Modifier
@@ -1022,16 +1374,49 @@ fun ModelStatusOverlayView(
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Image(
-                        painter = painterResource(
-                            id = if (isLoading) R.drawable.ic_oryon_model_loading else R.drawable.ic_oryon_fallback_arrows
-                        ),
-                        contentDescription = null,
-                        colorFilter = ColorFilter.tint(accentColor),
-                        modifier = Modifier
-                            .size(22.dp)
-                            .rotate(spinDeg),
-                    )
+                    Box(
+                        modifier = Modifier.size(20.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        when {
+                            isLoading && !comfort.reduceMotion -> {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(20.dp),
+                                    color = accentColor,
+                                    trackColor = accentColor.copy(alpha = 0.16f),
+                                    strokeWidth = 2.dp,
+                                    strokeCap = StrokeCap.Round,
+                                )
+                            }
+                            isLoading -> {
+                                Canvas(modifier = Modifier.size(20.dp)) {
+                                    val strokePx = 2.dp.toPx()
+                                    drawArc(
+                                        color = accentColor.copy(alpha = 0.16f),
+                                        startAngle = 0f,
+                                        sweepAngle = 360f,
+                                        useCenter = false,
+                                        style = Stroke(width = strokePx),
+                                    )
+                                    drawArc(
+                                        color = accentColor,
+                                        startAngle = -90f,
+                                        sweepAngle = 270f,
+                                        useCenter = false,
+                                        style = Stroke(width = strokePx, cap = StrokeCap.Round),
+                                    )
+                                }
+                            }
+                            else -> {
+                                Image(
+                                    painter = painterResource(id = R.drawable.ic_oryon_fallback_arrows),
+                                    contentDescription = null,
+                                    colorFilter = ColorFilter.tint(accentColor),
+                                    modifier = Modifier.size(20.dp),
+                                )
+                            }
+                        }
+                    }
                     Spacer(modifier = Modifier.width(10.dp))
                     Text(
                         text = if (isLoading) "$modelTitle · loading" else "Compatibility check",
@@ -1090,5 +1475,252 @@ fun ModelStatusOverlayView(
                 )
             }
         }
+    }
+}
+
+/**
+ * Confirmation gate shown before any external/irreversible phone action executes
+ * (`Confirm Phone Action`: Action, Recipient, Message, Risk · External, Cancel, Approve & Run).
+ */
+@Composable
+fun ConfirmPhoneActionSheetContent(
+    action: PendingPhoneAction,
+    accentColor: Color,
+    onApprove: () -> Unit,
+    onCancel: () -> Unit,
+) {
+    OryonSheetContainer {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.weight(1f),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(40.dp)
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(OryonColors.GlassControl)
+                        .border(BorderStroke(1.dp, accentColor.copy(alpha = 0.45f)), RoundedCornerShape(14.dp)),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Image(
+                        painter = painterResource(id = R.drawable.ic_oryon_shield_alert),
+                        contentDescription = null,
+                        colorFilter = ColorFilter.tint(accentColor),
+                        modifier = Modifier.size(20.dp),
+                    )
+                }
+                Spacer(modifier = Modifier.width(12.dp))
+                Column {
+                    Text(
+                        text = "Confirm Phone Action",
+                        color = OryonColors.Primary,
+                        fontSize = 19.sp,
+                        fontWeight = FontWeight.Medium,
+                    )
+                    Text(
+                        text = "Review carefully before Oryon proceeds.",
+                        color = OryonColors.Secondary,
+                        fontSize = 12.5.sp,
+                    )
+                }
+            }
+            Box(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(OryonColors.Card)
+                    .border(BorderStroke(1.dp, accentColor.copy(alpha = 0.45f)), RoundedCornerShape(14.dp))
+                    .padding(horizontal = 10.dp, vertical = 5.dp),
+            ) {
+                Text(
+                    text = "Risk · ${action.risk}",
+                    color = accentColor,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Medium,
+                )
+            }
+        }
+
+        Spacer(modifier = Modifier.height(16.dp))
+
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(22.dp))
+                .background(OryonColors.Card)
+                .border(BorderStroke(1.dp, OryonColors.BorderSubtle), RoundedCornerShape(22.dp))
+                .padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Text(
+                text = "PENDING ACTION",
+                color = OryonColors.Secondary,
+                fontSize = 9.5.sp,
+                fontWeight = FontWeight.Medium,
+                letterSpacing = 1.3.sp,
+            )
+            VerifyParamRow("Action", action.action)
+            Box(Modifier.fillMaxWidth().height(1.dp).background(OryonColors.BorderSubtle))
+            VerifyParamRow("Recipient", action.recipient)
+            Box(Modifier.fillMaxWidth().height(1.dp).background(OryonColors.BorderSubtle))
+            VerifyParamRow("Message", action.message)
+            Box(Modifier.fillMaxWidth().height(1.dp).background(OryonColors.BorderSubtle))
+            VerifyParamRow("Risk", "Risk · ${action.risk} (opens Messages composer)")
+        }
+
+        Spacer(modifier = Modifier.height(12.dp))
+        Text(
+            text = "Cancel or dismissing this sheet logs 'Paused / Not attempted' cleanly without touching Messages.",
+            color = OryonColors.Muted,
+            fontSize = 11.5.sp,
+            lineHeight = 16.sp,
+        )
+
+        Spacer(modifier = Modifier.height(16.dp))
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            OryonSecondaryPillButton(
+                text = "Cancel",
+                onClick = onCancel,
+                modifier = Modifier.weight(0.42f),
+            )
+            OryonPrimaryPillButton(
+                text = "Approve & Run",
+                onClick = onApprove,
+                modifier = Modifier.weight(0.58f),
+            )
+        }
+        Spacer(modifier = Modifier.height(8.dp))
+    }
+}
+
+/**
+ * Accessibility onboarding sheet triggered automatically when `read_active_screen` runs
+ * while Oryon Screen Assistant is disabled, or opened from Comfort & access.
+ */
+@Composable
+fun AccessibilityOnboardingSheetContent(
+    isEnabled: Boolean,
+    accentColor: Color,
+    onOpenSettings: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    OryonSheetContainer {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.weight(1f),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(40.dp)
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(OryonColors.GlassControl)
+                        .border(BorderStroke(1.dp, accentColor.copy(alpha = 0.40f)), RoundedCornerShape(14.dp)),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Image(
+                        painter = painterResource(id = R.drawable.ic_oryon_screen),
+                        contentDescription = null,
+                        colorFilter = ColorFilter.tint(accentColor),
+                        modifier = Modifier.size(20.dp),
+                    )
+                }
+                Spacer(modifier = Modifier.width(12.dp))
+                Column {
+                    Text(
+                        text = "Screen Assistant",
+                        color = OryonColors.Primary,
+                        fontSize = 20.sp,
+                        fontWeight = FontWeight.Medium,
+                    )
+                    Text(
+                        text = if (isEnabled) "Accessibility permission active" else "Enable Android Accessibility access",
+                        color = if (isEnabled) accentColor else OryonColors.Secondary,
+                        fontSize = 12.5.sp,
+                    )
+                }
+            }
+            Box(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(OryonColors.Card)
+                    .border(BorderStroke(1.dp, OryonColors.BorderSubtle), RoundedCornerShape(14.dp))
+                    .padding(horizontal = 10.dp, vertical = 5.dp),
+            ) {
+                Text(
+                    text = if (isEnabled) "Active" else "Off",
+                    color = if (isEnabled) accentColor else OryonColors.Secondary,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Medium,
+                )
+            }
+        }
+
+        Spacer(modifier = Modifier.height(16.dp))
+
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(22.dp))
+                .background(OryonColors.Card)
+                .border(BorderStroke(1.dp, OryonColors.BorderSubtle), RoundedCornerShape(22.dp))
+                .padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Text(
+                text = "ON-DEVICE PRIVACY GUARANTEES",
+                color = OryonColors.Secondary,
+                fontSize = 9.5.sp,
+                fontWeight = FontWeight.Medium,
+                letterSpacing = 1.3.sp,
+            )
+            VerifyParamRow("Activation", "Reads active window only when you ask")
+            Box(Modifier.fillMaxWidth().height(1.dp).background(OryonColors.BorderSubtle))
+            VerifyParamRow("Exclusions", "Skips password & FLAG_SECURE views")
+            Box(Modifier.fillMaxWidth().height(1.dp).background(OryonColors.BorderSubtle))
+            VerifyParamRow("Processing", "100% offline · zero network upload")
+        }
+
+        Spacer(modifier = Modifier.height(12.dp))
+        Text(
+            text = "In Android Settings -> Accessibility -> Downloaded apps, turn on Oryon Screen Assistant, then ask Oryon again.",
+            color = OryonColors.Muted,
+            fontSize = 11.5.sp,
+            lineHeight = 16.5.sp,
+        )
+
+        Spacer(modifier = Modifier.height(16.dp))
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            OryonSecondaryPillButton(
+                text = "Not now",
+                onClick = onDismiss,
+                modifier = Modifier.weight(0.40f),
+            )
+            OryonPrimaryPillButton(
+                text = if (isEnabled) "Open Settings" else "Enable Access",
+                onClick = {
+                    onDismiss()
+                    onOpenSettings()
+                },
+                modifier = Modifier.weight(0.60f),
+            )
+        }
+        Spacer(modifier = Modifier.height(8.dp))
     }
 }

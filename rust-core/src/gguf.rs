@@ -52,6 +52,12 @@ pub fn load_gguf<P: AsRef<Path>>(path: P, max_seq_cap: usize) -> io::Result<(Tra
     let file = File::open(path)?;
     let mmap = Arc::new(unsafe { Mmap::map(&file)? });
     let mmap_len = mmap.len();
+    if mmap_len < 24 {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "GGUF header truncated (< 24 bytes)",
+        ));
+    }
     let mut r = Cursor::new(&mmap[..]);
     let mut magic = [0u8; 4];
     r.read_exact(&mut magic)?;
@@ -169,8 +175,16 @@ pub fn load_gguf<P: AsRef<Path>>(path: P, max_seq_cap: usize) -> io::Result<(Tra
         }
     };
     let vocab_size = vocab_tokens.len();
-    let bos_id = get_u32(&meta, "tokenizer.ggml.bos_token_id").unwrap_or(1);
-    let eos_id = get_u32(&meta, "tokenizer.ggml.eos_token_id").unwrap_or(2);
+    let bos_id = get_u32(&meta, "tokenizer.ggml.bos_token_id")
+        .unwrap_or_else(|| if vocab_size > 1 { 1 } else { 0 });
+    let eos_id = get_u32(&meta, "tokenizer.ggml.eos_token_id")
+        .unwrap_or_else(|| if vocab_size > 2 { 2 } else { (vocab_size - 1) as u32 });
+    if (bos_id as usize) >= vocab_size || (eos_id as usize) >= vocab_size {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "GGUF bos_token_id or eos_token_id out of vocabulary bounds",
+        ));
+    }
     let add_bos = get_bool(&meta, "tokenizer.ggml.add_bos_token").unwrap_or(true);
     let tokenizer = BpeTokenizer::from_gguf_vocab(vocab_tokens, bos_id, eos_id);
 
@@ -813,5 +827,10 @@ mod tests {
         let oob = load_gguf(&p_oob, 16);
         let _ = std::fs::remove_file(&p_oob);
         assert!(oob.is_err());
+
+        let p_trunc = write_temp_gguf("trunc_hdr", b"GGUF\x03\x00\x00\x00");
+        let trunc = load_gguf(&p_trunc, 16);
+        let _ = std::fs::remove_file(&p_trunc);
+        assert!(trunc.is_err());
     }
 }

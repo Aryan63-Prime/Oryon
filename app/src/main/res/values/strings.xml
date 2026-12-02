@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Oryon AI</string>
+    <string name="accessibility_service_label">Oryon Screen Assistant</string>
+    <string name="accessibility_service_description">Reads visible UI text and interactive controls locally when you invoke Oryon. Automatically skips secure/password fields and keeps all screen context offline on device.</string>
+</resources>
