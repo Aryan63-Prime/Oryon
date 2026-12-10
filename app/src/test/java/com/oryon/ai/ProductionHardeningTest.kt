@@ -108,4 +108,16 @@ class ProductionHardeningTest {
         val unknownIdent = runCatching { SafeMathEvaluator.evaluate("foo + 2") }
         assertTrue(unknownIdent.isFailure)
     }
+
+    @Test
+    fun safeMathEvaluatorSupportsScientificNotationUnaryPowerAndNegZeroFormat() {
+        assertEquals(1e-5, SafeMathEvaluator.evaluate("1e-5"), 1e-12)
+        assertEquals(5000.0, SafeMathEvaluator.evaluate("2.5E+3 * 2"), 1e-9)
+        assertEquals(-4.0, SafeMathEvaluator.evaluate("-2^2"), 1e-9)
+        assertEquals(4.0, SafeMathEvaluator.evaluate("(-2)^2"), 1e-9)
+        assertEquals(0.25, SafeMathEvaluator.evaluate("2^-2"), 1e-9)
+        assertEquals("0", SafeMathEvaluator.formatNumber(-0.0))
+        assertEquals("0", SafeMathEvaluator.formatNumber(-1e-14))
+        assertEquals("-1e-9", SafeMathEvaluator.formatNumber(-1e-9))
+    }
 }

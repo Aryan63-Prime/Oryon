@@ -46,15 +46,17 @@ pub struct RunState {
 impl RunState {
     pub fn try_new(cfg: &ModelConfig) -> io::Result<Self> {
         cfg.checked_runstate_bytes()?;
+        let q_dim = cfg.q_dim();
+        let xb_dim = cfg.dim.max(q_dim);
         let kv_dim = cfg.kv_dim();
         let cache_size = cfg.n_layers * cfg.max_seq_len * kv_dim;
         let kv_blocks_per_pos = kv_dim.div_ceil(32);
         let scale_size = cfg.n_layers * cfg.max_seq_len * kv_blocks_per_pos;
         Ok(Self {
             x: vec![0.0; cfg.dim],
-            xb: vec![0.0; cfg.dim],
+            xb: vec![0.0; xb_dim],
             xb2: vec![0.0; cfg.dim],
-            q: vec![0.0; cfg.dim],
+            q: vec![0.0; q_dim],
             k: vec![0.0; kv_dim],
             v: vec![0.0; kv_dim],
             att: vec![0.0; cfg.n_heads * cfg.max_seq_len],
@@ -78,22 +80,24 @@ impl Transformer {
         mut gpu: Option<&mut VulkanGpu>, gpu_executed: &mut bool) {
         let cfg = &self.config;
         let kv_dim = cfg.kv_dim();
-        let head_dim = if cfg.n_heads > 0 { cfg.dim / cfg.n_heads } else { 0 };
+        let q_dim = cfg.q_dim();
+        let head_dim = if cfg.n_heads > 0 { cfg.head_dim() } else { 0 };
         let kv_mul = if cfg.n_kv_heads > 0 { cfg.n_heads / cfg.n_kv_heads } else { 0 };
         if token >= cfg.vocab_size
             || token >= self.token_embedding.rows()
             || pos >= cfg.max_seq_len
             || cfg.vocab_size == 0
             || cfg.dim == 0
+            || q_dim == 0
             || kv_dim == 0
             || head_dim == 0
             || kv_mul == 0
             || self.layers.len() < cfg.n_layers
             || self.final_norm.len() < cfg.dim
             || state.x.len() < cfg.dim
-            || state.xb.len() < cfg.dim
+            || state.xb.len() < cfg.dim.max(q_dim)
             || state.xb2.len() < cfg.dim
-            || state.q.len() < cfg.dim
+            || state.q.len() < q_dim
             || state.k.len() < kv_dim
             || state.v.len() < kv_dim
             || state.hb.len() < cfg.hidden_dim
@@ -113,25 +117,25 @@ impl Transformer {
         for l in 0..cfg.n_layers {
             let layer = &self.layers[l];
 
-            rms_norm(&mut state.xb, &state.x, &layer.attn_norm, cfg.rms_eps);
+            rms_norm(&mut state.xb[..dim], &state.x, &layer.attn_norm, cfg.rms_eps);
             if let Some(gpu) = gpu.as_deref_mut() {
-                if gpu.dispatch_matvec(&layer.wq, &state.xb, &mut state.q) {
+                if gpu.dispatch_matvec(&layer.wq, &state.xb[..dim], &mut state.q) {
                     *gpu_executed = true;
                 } else {
-                    layer.wq.matvec(&state.xb, &mut state.q, n_threads);
+                    layer.wq.matvec(&state.xb[..dim], &mut state.q, n_threads);
                 }
             } else {
-                layer.wq.matvec(&state.xb, &mut state.q, n_threads);
+                layer.wq.matvec(&state.xb[..dim], &mut state.q, n_threads);
             }
             for (matrix, output) in [(&layer.wk, &mut state.k), (&layer.wv, &mut state.v)] {
                 if let Some(gpu) = gpu.as_deref_mut() {
-                    if !gpu.dispatch_matvec(matrix, &state.xb, output) {
-                        matrix.matvec(&state.xb, output, n_threads);
+                    if !gpu.dispatch_matvec(matrix, &state.xb[..dim], output) {
+                        matrix.matvec(&state.xb[..dim], output, n_threads);
                     } else {
                         *gpu_executed = true;
                     }
                 } else {
-                    matrix.matvec(&state.xb, output, n_threads);
+                    matrix.matvec(&state.xb[..dim], output, n_threads);
                 }
             }
 
@@ -151,7 +155,7 @@ impl Transformer {
             quantize_q8_cache(&state.k, &mut state.key_cache, &mut state.key_cache_scales, val_pos_off, scale_pos_off);
             quantize_q8_cache(&state.v, &mut state.value_cache, &mut state.value_cache_scales, val_pos_off, scale_pos_off);
 
-            state.xb.fill(0.0);
+            state.xb[..q_dim].fill(0.0);
             for h in 0..cfg.n_heads {
                 let q_head = &state.q[h * head_dim..(h + 1) * head_dim];
                 let att_slice = &mut state.att[h * cfg.max_seq_len..h * cfg.max_seq_len + pos + 1];
@@ -184,25 +188,25 @@ impl Transformer {
             }
 
             if let Some(gpu) = gpu.as_deref_mut() {
-                if !gpu.dispatch_matvec(&layer.wo, &state.xb, &mut state.xb2) {
-                    layer.wo.matvec(&state.xb, &mut state.xb2, n_threads);
+                if !gpu.dispatch_matvec(&layer.wo, &state.xb[..q_dim], &mut state.xb2) {
+                    layer.wo.matvec(&state.xb[..q_dim], &mut state.xb2, n_threads);
                 } else { *gpu_executed = true; }
-            } else { layer.wo.matvec(&state.xb, &mut state.xb2, n_threads); }
+            } else { layer.wo.matvec(&state.xb[..q_dim], &mut state.xb2, n_threads); }
             for i in 0..dim {
                 state.x[i] += state.xb2[i];
             }
 
-            rms_norm(&mut state.xb, &state.x, &layer.ffn_norm, cfg.rms_eps);
+            rms_norm(&mut state.xb[..dim], &state.x, &layer.ffn_norm, cfg.rms_eps);
             if let Some(gpu) = gpu.as_deref_mut() {
-                if !gpu.dispatch_matvec(&layer.w_gate, &state.xb, &mut state.hb) {
-                    layer.w_gate.matvec(&state.xb, &mut state.hb, n_threads);
+                if !gpu.dispatch_matvec(&layer.w_gate, &state.xb[..dim], &mut state.hb) {
+                    layer.w_gate.matvec(&state.xb[..dim], &mut state.hb, n_threads);
                 } else { *gpu_executed = true; }
-                if !gpu.dispatch_matvec(&layer.w_up, &state.xb, &mut state.hb2) {
-                    layer.w_up.matvec(&state.xb, &mut state.hb2, n_threads);
+                if !gpu.dispatch_matvec(&layer.w_up, &state.xb[..dim], &mut state.hb2) {
+                    layer.w_up.matvec(&state.xb[..dim], &mut state.hb2, n_threads);
                 } else { *gpu_executed = true; }
             } else {
-                layer.w_gate.matvec(&state.xb, &mut state.hb, n_threads);
-                layer.w_up.matvec(&state.xb, &mut state.hb2, n_threads);
+                layer.w_gate.matvec(&state.xb[..dim], &mut state.hb, n_threads);
+                layer.w_up.matvec(&state.xb[..dim], &mut state.hb2, n_threads);
             }
             for i in 0..cfg.hidden_dim {
                 state.hb[i] = silu(state.hb[i]) * state.hb2[i];
@@ -217,10 +221,10 @@ impl Transformer {
             }
         }
 
-        rms_norm(&mut state.xb, &state.x, &self.final_norm, cfg.rms_eps);
+        rms_norm(&mut state.xb[..dim], &state.x, &self.final_norm, cfg.rms_eps);
         match &self.lm_head {
-            Some(head) => dispatch_one(head, &state.xb, &mut state.logits, n_threads, gpu.as_deref_mut(), gpu_executed),
-            None => dispatch_one(&self.token_embedding, &state.xb, &mut state.logits, n_threads, gpu.as_deref_mut(), gpu_executed),
+            Some(head) => dispatch_one(head, &state.xb[..dim], &mut state.logits, n_threads, gpu.as_deref_mut(), gpu_executed),
+            None => dispatch_one(&self.token_embedding, &state.xb[..dim], &mut state.logits, n_threads, gpu.as_deref_mut(), gpu_executed),
         }
     }
 
@@ -238,11 +242,7 @@ impl Transformer {
             ));
         }
         let mut r = BufReader::new(file);
-        let mut config = ModelConfig::read_from(&mut r)?;
-        if max_seq_cap > 0 {
-            config.max_seq_len = config.max_seq_len.min(max_seq_cap);
-        }
-        config.validate()?;
+        let config = ModelConfig::read_from_with_cap(&mut r, max_seq_cap)?;
 
         let q = config.quant_type;
         let dim = config.dim;
@@ -373,9 +373,15 @@ fn quantize_q8_cache(
     for (block_index, block) in src.chunks(32).enumerate() {
         let mut max_abs = 0.0f32;
         for &v in block {
-            max_abs = max_abs.max(v.abs());
+            if v.is_finite() {
+                max_abs = max_abs.max(v.abs());
+            }
         }
-        let scale = if max_abs > 0.0 { max_abs / 127.0 } else { 1.0 };
+        let scale = if max_abs.is_finite() && max_abs > 0.0 {
+            max_abs / 127.0
+        } else {
+            1.0
+        };
         let cache_block = scale_offset + block_index;
         if cache_block < scales.len() {
             scales[cache_block] = scale;
@@ -383,14 +389,19 @@ fn quantize_q8_cache(
         for (i, &v) in block.iter().enumerate() {
             let index = val_offset + block_index * 32 + i;
             if index < dst.len() {
-                dst[index] = (v / scale).round().clamp(-127.0, 127.0) as i8;
+                let safe_v = if v.is_finite() { v } else { 0.0 };
+                dst[index] = (safe_v / scale).round().clamp(-127.0, 127.0) as i8;
             }
         }
     }
 }
 
 fn dequant_q8_cache(cache: &[i8], scales: &[f32], index: usize, scale_block: usize) -> f32 {
-    let scale = scales.get(scale_block).copied().unwrap_or(1.0);
+    let scale = scales
+        .get(scale_block)
+        .copied()
+        .filter(|s| s.is_finite())
+        .unwrap_or(1.0);
     cache.get(index).map(|&v| v as f32 * scale).unwrap_or(0.0)
 }
 
@@ -455,6 +466,7 @@ mod tests {
             rms_eps: 1e-5,
             tied_embeddings: true,
             add_bos: false,
+            head_dim_override: None,
         };
         let mut st = RunState::try_new(&cfg).unwrap();
         let kv0 = [127.0f32, 0.0, 0.0, 0.0];
@@ -467,6 +479,21 @@ mod tests {
         let d1 = dequant_q8_cache(&st.key_cache, &st.key_cache_scales, kv_dim, blocks_per_pos);
         assert!((d0 - 127.0).abs() < 1e-2, "pos 0 clobbered: got {}", d0);
         assert!((d1 - 1.0).abs() < 1e-2, "pos 1 wrong: got {}", d1);
+    }
+
+    #[test]
+    fn kv_cache_sanitizes_inf_and_nan_without_producing_nan() {
+        let mut cache = vec![0i8; 32];
+        let mut scales = vec![1.0f32; 1];
+        let src = [f32::INFINITY, f32::NEG_INFINITY, f32::NAN, 2.0, -2.0];
+        quantize_q8_cache(&src, &mut cache, &mut scales, 0, 0);
+        assert!(scales[0].is_finite());
+        for i in 0..src.len() {
+            let v = dequant_q8_cache(&cache, &scales, i, 0);
+            assert!(v.is_finite(), "element {} produced non-finite {}", i, v);
+        }
+        assert_eq!(dequant_q8_cache(&cache, &scales, 0, 0), 0.0);
+        assert!((dequant_q8_cache(&cache, &scales, 3, 0) - 2.0).abs() < 0.05);
     }
 
     #[test]

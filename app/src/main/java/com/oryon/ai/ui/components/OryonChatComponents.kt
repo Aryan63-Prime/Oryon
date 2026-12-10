@@ -76,9 +76,14 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.oryon.ai.R
+import com.oryon.ai.agent.CompiledWorkflow
+import com.oryon.ai.agent.ToolDispatchSpec
 import com.oryon.ai.agent.UndoableChangeKind
 import com.oryon.ai.agent.VerifiedChangeRecord
 import com.oryon.ai.agent.undoActionLabel
+import com.oryon.ai.runtime.SiliconThermalTier
+import com.oryon.ai.runtime.TriSiliconSnapshot
+import java.util.Locale
 import com.oryon.ai.ui.theme.LocalOryonComfort
 import com.oryon.ai.ui.theme.OryonColors
 import com.oryon.ai.ui.theme.OryonMotionTokens
@@ -112,6 +117,9 @@ data class ChatMessage(
     val wasCancelled: Boolean = false,
     val steps: List<RuntimeStep> = emptyList(),
     val verifiedChanges: List<VerifiedChangeRecord> = emptyList(),
+    val traceGoalPrompt: String? = null,
+    val compiledTraceSteps: List<ToolDispatchSpec> = emptyList(),
+    val failedWorkflow: CompiledWorkflow? = null,
 )
 
 enum class SessionStatus {
@@ -556,6 +564,8 @@ fun ChatConversationStream(
     onInspectVerification: (ChatMessage) -> Unit,
     onContinuePaused: (Int) -> Unit,
     onUndoVerifiedChange: (Int, VerifiedChangeRecord) -> Unit,
+    onSaveAsMacro: ((ChatMessage) -> Unit)? = null,
+    onSelfHealWorkflow: ((CompiledWorkflow) -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     val comfort = LocalOryonComfort.current
@@ -609,6 +619,8 @@ fun ChatConversationStream(
                     onInspectVerification = onInspectVerification,
                     onContinuePaused = { onContinuePaused(index) },
                     onUndoChange = { change -> onUndoVerifiedChange(index, change) },
+                    onSaveAsMacro = onSaveAsMacro,
+                    onSelfHealWorkflow = onSelfHealWorkflow,
                 )
             }
         }
@@ -693,6 +705,8 @@ private fun AssistantMessageTurn(
     onInspectVerification: (ChatMessage) -> Unit,
     onContinuePaused: () -> Unit,
     onUndoChange: (VerifiedChangeRecord) -> Unit,
+    onSaveAsMacro: ((ChatMessage) -> Unit)? = null,
+    onSelfHealWorkflow: ((CompiledWorkflow) -> Unit)? = null,
 ) {
     var stepsExpanded by remember { mutableStateOf(true) }
     var thoughtExpanded by remember { mutableStateOf(false) }
@@ -853,6 +867,91 @@ private fun AssistantMessageTurn(
                 accentColor = accentColor,
                 onUndoChange = onUndoChange,
             )
+        }
+
+        val failedWorkflow = message.failedWorkflow
+        if (!isStreamingNow && failedWorkflow != null && onSelfHealWorkflow != null) {
+            val comfort = LocalOryonComfort.current
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .oryonGlassSurface(
+                        shape = RoundedCornerShape(18.dp),
+                        reduceTransparency = comfort.reduceTransparency,
+                        fillAlpha = 0.08f,
+                        borderAlpha = 0.35f,
+                    )
+                    .border(
+                        BorderStroke(1.dp, OryonColors.ErrorRed.copy(alpha = 0.45f)),
+                        RoundedCornerShape(18.dp),
+                    )
+                    .padding(horizontal = 14.dp, vertical = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text(
+                    text = "Workflow interrupted (${failedWorkflow.slashCommand})",
+                    color = OryonColors.ErrorRed,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Medium,
+                )
+                if (failedWorkflow.originalGoalPrompt.isNotBlank()) {
+                    Row(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(18.dp))
+                            .background(OryonColors.Card)
+                            .border(
+                                BorderStroke(1.dp, accentColor.copy(alpha = 0.50f)),
+                                RoundedCornerShape(18.dp),
+                            )
+                            .clickable(enabled = canContinue) { onSelfHealWorkflow(failedWorkflow) }
+                            .padding(horizontal = 13.dp, vertical = 7.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Image(
+                            painter = painterResource(id = R.drawable.ic_oryon_fallback_arrows),
+                            contentDescription = "Self-Heal with NPU",
+                            colorFilter = ColorFilter.tint(accentColor),
+                            modifier = Modifier.size(13.dp),
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = "Self-Heal with NPU",
+                            color = OryonColors.Primary,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Medium,
+                        )
+                    }
+                }
+            }
+        }
+
+        if (!isStreamingNow && message.compiledTraceSteps.size >= 2 && onSaveAsMacro != null) {
+            Row(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(18.dp))
+                    .background(OryonColors.Card)
+                    .border(
+                        BorderStroke(1.dp, accentColor.copy(alpha = 0.42f)),
+                        RoundedCornerShape(18.dp),
+                    )
+                    .clickable { onSaveAsMacro(message) }
+                    .padding(horizontal = 13.dp, vertical = 7.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Image(
+                    painter = painterResource(id = R.drawable.ic_oryon_shield_check),
+                    contentDescription = "Save as Instant Macro",
+                    colorFilter = ColorFilter.tint(accentColor),
+                    modifier = Modifier.size(13.dp),
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(
+                    text = "Save as Instant Macro · ${message.compiledTraceSteps.size} steps",
+                    color = OryonColors.Primary,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Medium,
+                )
+            }
         }
 
         if (!isStreamingNow && message.text.isNotEmpty()) {
@@ -1120,7 +1219,10 @@ fun OryonGlassComposer(
     )
 
     val cornerRadius = if (attachment != null || inputText.contains('\n') || inputText.length > 36) 28.dp else 34.dp
-    val canSend = modelReady && !isLoadingModel && !isRecordingVoice && !thermalThrottled &&
+    val isSlashDraft = inputText.trimStart().startsWith("/") && attachment == null
+    val canSend = ((modelReady && !thermalThrottled) || isSlashDraft) &&
+        !isLoadingModel &&
+        !isRecordingVoice &&
         (inputText.isNotBlank() || attachment != null)
     val agentHighlight = oryonMode == OryonMode.AGENT
 
@@ -1627,6 +1729,193 @@ private fun ProcessQuickChip(
             color = OryonColors.Primary,
             fontSize = 11.5.sp,
             fontWeight = FontWeight.Medium,
+        )
+    }
+}
+
+/**
+ * Compact expandable Tri-Silicon Live Telemetry HUD pill displaying NPU/GPU/CPU state,
+ * last decode throughput/TTFT, thermal budget, RAM, compiled macros, Second Brain count,
+ * and Local Edge Server status.
+ */
+@Composable
+fun TriSiliconHudPill(
+    snapshot: TriSiliconSnapshot,
+    accentColor: Color,
+    onOpenControls: () -> Unit,
+    onOpenEdgeSettings: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val comfort = LocalOryonComfort.current
+    var expanded by remember { mutableStateOf(false) }
+
+    val hudTint = when (snapshot.thermalBudget.tier) {
+        SiliconThermalTier.CRITICAL -> OryonColors.ErrorRed
+        SiliconThermalTier.THROTTLED -> Color(0xFFFFB74D)
+        else -> accentColor
+    }
+
+    Column(
+        modifier = modifier
+            .fillMaxWidth()
+            .padding(horizontal = 20.dp),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .oryonGlassSurface(
+                    shape = RoundedCornerShape(16.dp),
+                    reduceTransparency = comfort.reduceTransparency,
+                    fillAlpha = 0.065f,
+                    borderAlpha = 0.22f,
+                )
+                .clickable { expanded = !expanded }
+                .padding(horizontal = 12.dp, vertical = 7.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.weight(1f),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(7.dp)
+                        .clip(CircleShape)
+                        .background(hudTint),
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+                Text(
+                    text = "SILICON HUD",
+                    color = hudTint,
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    letterSpacing = 1.1.sp,
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+                Text(
+                    text = snapshot.compactSummaryLine(),
+                    color = OryonColors.Secondary,
+                    fontSize = 11.sp,
+                    fontFamily = FontFamily.Monospace,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            Text(
+                text = if (expanded) "Hide" else "Details",
+                color = OryonColors.Muted,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.Medium,
+            )
+        }
+
+        if (expanded) {
+            Spacer(modifier = Modifier.height(6.dp))
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .oryonGlassSurface(
+                        shape = RoundedCornerShape(18.dp),
+                        reduceTransparency = comfort.reduceTransparency,
+                        fillAlpha = 0.085f,
+                        borderAlpha = 0.24f,
+                    )
+                    .padding(horizontal = 14.dp, vertical = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                HudMetricRow("Engine", "${snapshot.acceleratorLabel} · ${snapshot.modelName}")
+                val perfDetail = if (snapshot.lastDecodeTokPerSec > 0.0) {
+                    "%.1f tok/s · prefill %.1f tok/s · TTFT %d ms".format(
+                        Locale.US,
+                        snapshot.lastDecodeTokPerSec,
+                        snapshot.lastPrefillTokPerSec,
+                        snapshot.lastTtftMs,
+                    )
+                } else {
+                    "Idle · ready for zero-TTFT or NPU turn"
+                }
+                HudMetricRow("Throughput", perfDetail)
+                val headroomStr = if (snapshot.thermalBudget.headroom.isNaN()) {
+                    "nominal"
+                } else {
+                    "%.2f".format(Locale.US, snapshot.thermalBudget.headroom)
+                }
+                HudMetricRow(
+                    "Thermal",
+                    "${snapshot.thermalBudget.statusBadge} (headroom $headroomStr · cap ${snapshot.thermalBudget.maxOutputTokensCap} tok)",
+                )
+                HudMetricRow(
+                    "RAM",
+                    "%.2f GB free / %.2f GB total".format(Locale.US, snapshot.freeRamGb, snapshot.totalRamGb),
+                )
+                HudMetricRow(
+                    "Memory & Flows",
+                    "${snapshot.compiledWorkflowCount} compiled macros · ${snapshot.secondBrainCount} Second Brain notes",
+                )
+                HudMetricRow("Edge Node", snapshot.edgeServerStatus)
+
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(OryonColors.Card)
+                            .border(BorderStroke(1.dp, accentColor.copy(alpha = 0.42f)), RoundedCornerShape(14.dp))
+                            .clickable(onClick = onOpenControls)
+                            .padding(horizontal = 11.dp, vertical = 6.dp),
+                    ) {
+                        Text(
+                            text = "Silicon Controls",
+                            color = OryonColors.Primary,
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.Medium,
+                        )
+                    }
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(OryonColors.Card)
+                            .border(BorderStroke(1.dp, OryonColors.BorderSubtle), RoundedCornerShape(14.dp))
+                            .clickable(onClick = onOpenEdgeSettings)
+                            .padding(horizontal = 11.dp, vertical = 6.dp),
+                    ) {
+                        Text(
+                            text = "Edge Server",
+                            color = OryonColors.Primary,
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.Medium,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun HudMetricRow(label: String, value: String) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.Top,
+    ) {
+        Text(
+            text = label,
+            color = OryonColors.Muted,
+            fontSize = 11.sp,
+            modifier = Modifier.width(96.dp),
+        )
+        Text(
+            text = value,
+            color = OryonColors.Primary,
+            fontSize = 11.sp,
+            fontFamily = FontFamily.Monospace,
+            modifier = Modifier.weight(1f),
         )
     }
 }

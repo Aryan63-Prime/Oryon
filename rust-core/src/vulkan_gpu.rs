@@ -10,6 +10,10 @@ pub struct VulkanGpu {
     pub name: String,
     initialized: bool,
     pipeline_ready: bool,
+    poisoned: bool,
+    max_storage_buffer_range: u64,
+    max_memory_allocation_size: u64,
+    max_workgroup_count_x: u32,
     instance: Option<ash::Instance>,
     device: Option<ash::Device>,
     physical: Option<vk::PhysicalDevice>,
@@ -24,6 +28,8 @@ pub struct VulkanGpu {
     buffers: Option<PersistentBuffers>,
     weight_cache: std::collections::HashMap<usize, Vec<f32>>,
     weight_cache_bytes: usize,
+    // MUST remain the final field so Drop destroys device & instance BEFORE libvulkan.so unloads.
+    _entry: Option<Entry>,
 }
 
 struct PersistentBuffers {
@@ -45,7 +51,9 @@ impl Drop for VulkanGpu {
     fn drop(&mut self) {
         if let Some(device) = self.device.as_ref() {
             unsafe {
-                let _ = device.device_wait_idle();
+                if !self.poisoned {
+                    let _ = device.device_wait_idle();
+                }
                 if let Some(b) = self.buffers.take() {
                     destroy_persistent_buffers(device, b);
                 }
@@ -72,6 +80,8 @@ impl Drop for VulkanGpu {
                 instance.destroy_instance(None);
             }
         }
+        // Explicitly keep `_entry` alive until after device and instance are destroyed.
+        let _ = self._entry.take();
     }
 }
 
@@ -134,7 +144,7 @@ impl VulkanGpu {
                     unsafe { instance.destroy_instance(None) };
                     unavailable("Vulkan GPU")
                 } else {
-                    init_compute(instance, devices[device_index], name)
+                    init_compute(entry, instance, devices[device_index], &props, name)
                 }
             }
             None => {
@@ -161,6 +171,7 @@ impl VulkanGpu {
         if !self.available
             || !self.initialized
             || !self.pipeline_ready
+            || self.poisoned
             || matrix.rows() < 256
             || matrix.cols() == 0
             || input.len() != matrix.cols()
@@ -261,6 +272,13 @@ impl VulkanGpu {
         let Some(y_bytes) = output.len().checked_mul(4) else { return false; };
         let s_bytes = 64usize;
 
+        let max_buf_range = self.max_storage_buffer_range.min(self.max_memory_allocation_size);
+        let max_req = x_bytes.max(w_bytes).max(y_bytes).max(s_bytes).max(64).next_multiple_of(64) as u64;
+        let dispatch_groups_x = ((rows as u32).saturating_add(63)) / 64;
+        if max_req > max_buf_range || dispatch_groups_x > self.max_workgroup_count_x {
+            return false;
+        }
+
         let device = match self.device.as_ref() {
             Some(d) => d,
             None => return false,
@@ -318,7 +336,16 @@ impl VulkanGpu {
                     destroy_persistent_buffers(device, old);
                 }
             }
-            if let Ok(b) = allocate_persistent(instance, device, physical, new_x, new_w, s_bytes, new_y) {
+            if let Ok(b) = allocate_persistent(
+                instance,
+                device,
+                physical,
+                new_x,
+                new_w,
+                s_bytes,
+                new_y,
+                self.max_memory_allocation_size,
+            ) {
                 self.buffers = Some(b);
             } else {
                 return false;
@@ -445,7 +472,11 @@ impl VulkanGpu {
                 return false;
             }
             if device.queue_wait_idle(queue).is_err() {
-                cleanup_cmd(device, command);
+                // Command buffer may still be in-flight on the GPU; do NOT free it here.
+                // Poison the Vulkan backend so all subsequent operations fall back cleanly to CPU.
+                self.poisoned = true;
+                self.available = false;
+                self.pipeline_ready = false;
                 return false;
             }
             cleanup_cmd(device, command);
@@ -471,6 +502,10 @@ fn unavailable(reason: &str) -> VulkanGpu {
         name: reason.to_string(),
         initialized: false,
         pipeline_ready: false,
+        poisoned: false,
+        max_storage_buffer_range: 0,
+        max_memory_allocation_size: 0,
+        max_workgroup_count_x: 0,
         instance: None,
         device: None,
         physical: None,
@@ -485,10 +520,17 @@ fn unavailable(reason: &str) -> VulkanGpu {
         buffers: None,
         weight_cache: std::collections::HashMap::new(),
         weight_cache_bytes: 0,
+        _entry: None,
     }
 }
 
-fn init_compute(instance: ash::Instance, physical: vk::PhysicalDevice, name: String) -> VulkanGpu {
+fn init_compute(
+    entry: Entry,
+    instance: ash::Instance,
+    physical: vk::PhysicalDevice,
+    props: &vk::PhysicalDeviceProperties,
+    name: String,
+) -> VulkanGpu {
     let families = unsafe { instance.get_physical_device_queue_family_properties(physical) };
     let queue_family = match families
         .iter()
@@ -497,6 +539,7 @@ fn init_compute(instance: ash::Instance, physical: vk::PhysicalDevice, name: Str
         Some(index) => index as u32,
         None => {
             unsafe { instance.destroy_instance(None) };
+            drop(entry);
             return unavailable("No Vulkan compute queue");
         }
     };
@@ -509,16 +552,25 @@ fn init_compute(instance: ash::Instance, physical: vk::PhysicalDevice, name: Str
         Ok(device) => device,
         Err(_) => {
             unsafe { instance.destroy_instance(None) };
+            drop(entry);
             return unavailable("Vulkan compute device unavailable");
         }
     };
     let queue = unsafe { device.get_device_queue(queue_family, 0) };
 
+    let max_storage_buffer_range = (props.limits.max_storage_buffer_range as u64).max(64);
+    let max_workgroup_count_x = props.limits.max_compute_work_group_count[0];
+    let max_memory_allocation_size = (MAX_GPU_WEIGHT_CACHE_BYTES as u64).min(max_storage_buffer_range);
+
     let mut gpu = VulkanGpu {
-        available: true,
+        available: false,
         name,
-        initialized: true,
+        initialized: false,
         pipeline_ready: false,
+        poisoned: false,
+        max_storage_buffer_range,
+        max_memory_allocation_size,
+        max_workgroup_count_x,
         instance: Some(instance),
         device: Some(device),
         physical: Some(physical),
@@ -533,9 +585,17 @@ fn init_compute(instance: ash::Instance, physical: vk::PhysicalDevice, name: Str
         buffers: None,
         weight_cache: std::collections::HashMap::new(),
         weight_cache_bytes: 0,
+        _entry: Some(entry),
     };
-    gpu.pipeline_ready = init_pipeline(&mut gpu).is_ok();
-    gpu
+    if init_pipeline(&mut gpu).is_ok() {
+        gpu.pipeline_ready = true;
+        gpu.initialized = true;
+        gpu.available = true;
+        gpu
+    } else {
+        drop(gpu);
+        unavailable("Vulkan compute pipeline unavailable")
+    }
 }
 
 fn init_pipeline(gpu: &mut VulkanGpu) -> Result<(), vk::Result> {
@@ -681,18 +741,30 @@ fn allocate_bound_buffer(
     device: &ash::Device,
     props: &vk::PhysicalDeviceMemoryProperties,
     size_bytes: usize,
+    max_memory_allocation_size: u64,
 ) -> Result<(vk::Buffer, vk::DeviceMemory), vk::Result> {
+    let aligned_size = size_bytes.max(64).next_multiple_of(64) as u64;
+    if aligned_size > max_memory_allocation_size {
+        return Err(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY);
+    }
     let create = vk::BufferCreateInfo::default()
-        .size(size_bytes.max(64).next_multiple_of(64) as u64)
+        .size(aligned_size)
         .usage(vk::BufferUsageFlags::STORAGE_BUFFER)
         .sharing_mode(vk::SharingMode::EXCLUSIVE);
     let buf = unsafe { device.create_buffer(&create, None)? };
     let req = unsafe { device.get_buffer_memory_requirements(buf) };
-    let Some(memory_type) = props.memory_types[..props.memory_type_count as usize]
+    if req.size > max_memory_allocation_size {
+        unsafe { device.destroy_buffer(buf, None) };
+        return Err(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY);
+    }
+    let type_count = (props.memory_type_count as usize)
+        .min(props.memory_types.len())
+        .min(32);
+    let Some(memory_type) = props.memory_types[..type_count]
         .iter()
         .enumerate()
         .find(|(index, t)| {
-            req.memory_type_bits & (1 << index) != 0
+            (req.memory_type_bits & (1u32 << *index)) != 0
                 && t.property_flags.contains(vk::MemoryPropertyFlags::HOST_COHERENT)
                 && t.property_flags.contains(vk::MemoryPropertyFlags::HOST_VISIBLE)
         })
@@ -729,6 +801,7 @@ fn allocate_persistent(
     cap_w: usize,
     cap_s: usize,
     cap_y: usize,
+    max_memory_allocation_size: u64,
 ) -> Result<PersistentBuffers, vk::Result> {
     let props = unsafe { instance.get_physical_device_memory_properties(physical) };
     let cap_x = cap_x.max(64).next_multiple_of(64);
@@ -736,8 +809,8 @@ fn allocate_persistent(
     let cap_s = cap_s.max(64).next_multiple_of(64);
     let cap_y = cap_y.max(64).next_multiple_of(64);
 
-    let (x, memory_x) = allocate_bound_buffer(device, &props, cap_x)?;
-    let (w, memory_w) = match allocate_bound_buffer(device, &props, cap_w) {
+    let (x, memory_x) = allocate_bound_buffer(device, &props, cap_x, max_memory_allocation_size)?;
+    let (w, memory_w) = match allocate_bound_buffer(device, &props, cap_w, max_memory_allocation_size) {
         Ok(v) => v,
         Err(e) => {
             unsafe {
@@ -747,7 +820,7 @@ fn allocate_persistent(
             return Err(e);
         }
     };
-    let (s, memory_s) = match allocate_bound_buffer(device, &props, cap_s) {
+    let (s, memory_s) = match allocate_bound_buffer(device, &props, cap_s, max_memory_allocation_size) {
         Ok(v) => v,
         Err(e) => {
             unsafe {
@@ -759,7 +832,7 @@ fn allocate_persistent(
             return Err(e);
         }
     };
-    let (y, memory_y) = match allocate_bound_buffer(device, &props, cap_y) {
+    let (y, memory_y) = match allocate_bound_buffer(device, &props, cap_y, max_memory_allocation_size) {
         Ok(v) => v,
         Err(e) => {
             unsafe {

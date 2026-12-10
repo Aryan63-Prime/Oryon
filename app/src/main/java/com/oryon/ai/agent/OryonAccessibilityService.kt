@@ -18,6 +18,16 @@ import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
 import java.util.concurrent.atomic.AtomicReference
 
+data class PinnedUiTarget(
+    val index: Int,
+    val packageName: String,
+    val viewIdResourceName: String?,
+    val bounds: Rect,
+    val role: String = "View",
+    val label: String = "",
+    val editable: Boolean = false,
+)
+
 data class IndexedScreenNode(
     val index: Int,
     val role: String,
@@ -26,6 +36,8 @@ data class IndexedScreenNode(
     val clickable: Boolean,
     val scrollable: Boolean,
     val editable: Boolean,
+    val packageName: String = "",
+    val viewIdResourceName: String? = null,
 )
 
 data class ActiveScreenSnapshot(
@@ -33,6 +45,7 @@ data class ActiveScreenSnapshot(
     val packageName: String,
     val nodes: List<IndexedScreenNode>,
     val skippedPasswordCount: Int = 0,
+    val sensitiveRects: List<Rect> = emptyList(),
     val protectedWindowNotice: String? = null,
 ) {
     fun toCompactPromptText(): String {
@@ -64,7 +77,7 @@ data class ActiveScreenSnapshot(
 
 /**
  * Local accessibility bridge for on-device screen understanding and opt-in navigation.
- * Skips password/protected inputs cleanly and holds no raw node references across calls.
+ * Pins node identity across snapshots and fails closed without blind coordinate taps.
  */
 class OryonAccessibilityService : AccessibilityService() {
 
@@ -77,7 +90,7 @@ class OryonAccessibilityService : AccessibilityService() {
         var instance: OryonAccessibilityService? = null
             private set
 
-        private val latestSnapshot = AtomicReference<List<IndexedScreenNode>>(emptyList())
+        private val latestSnapshotTargets = AtomicReference<List<PinnedUiTarget>>(emptyList())
 
         fun isServiceEnabled(context: Context): Boolean {
             if (instance != null) return true
@@ -117,10 +130,13 @@ class OryonAccessibilityService : AccessibilityService() {
             true
         }.getOrDefault(false)
 
+        fun currentFocusedPackageName(): String? =
+            instance?.currentTargetPackageName()
+
         fun readActiveScreenSnapshot(context: Context): ActiveScreenSnapshot {
             val svc = instance
             if (svc == null || !isServiceEnabled(context)) {
-                latestSnapshot.set(emptyList())
+                latestSnapshotTargets.set(emptyList())
                 return ActiveScreenSnapshot(
                     enabled = false,
                     packageName = "",
@@ -130,20 +146,36 @@ class OryonAccessibilityService : AccessibilityService() {
             return svc.readActiveScreenSnapshot()
         }
 
-        fun performClickByIndex(index: Int): Boolean =
-            instance?.performClickByIndex(index) ?: false
+        fun verifyPinnedTarget(
+            index: Int,
+            requireEditable: Boolean = false,
+        ): Pair<PinnedUiTarget?, String?> {
+            val svc = instance
+                ?: return null to "Accessibility service is unavailable."
+            return svc.verifyPinnedTarget(index, requireEditable)
+        }
 
-        fun performTypeTextByIndex(index: Int, text: String): Boolean =
-            instance?.performTypeTextByIndex(index, text) ?: false
+        fun latestSnapshotTargets(): List<PinnedUiTarget> = latestSnapshotTargets.get()
 
-        fun performScroll(direction: String): Boolean =
-            instance?.performScroll(direction) ?: false
+        fun performClickByIndex(index: Int): Pair<Boolean, String> =
+            instance?.performClickByIndex(index)
+                ?: (false to "Accessibility service is unavailable.")
 
-        fun performGlobalBack(): Boolean =
-            instance?.performGlobalBack() ?: false
+        fun performTypeTextByIndex(index: Int, text: String): Pair<Boolean, String> =
+            instance?.performTypeTextByIndex(index, text)
+                ?: (false to "Accessibility service is unavailable.")
 
-        fun performGlobalHome(): Boolean =
-            instance?.performGlobalHome() ?: false
+        fun performScroll(direction: String): Pair<Boolean, String> =
+            instance?.performScroll(direction)
+                ?: (false to "Accessibility service is unavailable.")
+
+        fun performGlobalBack(): Pair<Boolean, String> =
+            instance?.performGlobalBack()
+                ?: (false to "Accessibility service is unavailable.")
+
+        fun performGlobalHome(): Pair<Boolean, String> =
+            instance?.performGlobalHome()
+                ?: (false to "Accessibility service is unavailable.")
     }
 
     override fun onServiceConnected() {
@@ -161,7 +193,7 @@ class OryonAccessibilityService : AccessibilityService() {
         if (instance === this) {
             instance = null
         }
-        latestSnapshot.set(emptyList())
+        latestSnapshotTargets.set(emptyList())
         return super.onUnbind(intent)
     }
 
@@ -169,24 +201,31 @@ class OryonAccessibilityService : AccessibilityService() {
         if (instance === this) {
             instance = null
         }
-        latestSnapshot.set(emptyList())
+        latestSnapshotTargets.set(emptyList())
         super.onDestroy()
     }
+
+    fun currentTargetPackageName(): String? =
+        selectTargetWindowRoot()?.let { root ->
+            safeNodeOp<String?>(null) { root.packageName?.toString()?.takeIf { it.isNotBlank() } }
+        }
 
     fun readActiveScreenSnapshot(): ActiveScreenSnapshot {
         val root = selectTargetWindowRoot()
         if (root == null) {
-            latestSnapshot.set(emptyList())
+            latestSnapshotTargets.set(emptyList())
             return ActiveScreenSnapshot(
                 enabled = true,
                 packageName = "",
                 nodes = emptyList(),
-                protectedWindowNotice = "Active window unavailable or protected by Android FLAG_SECURE.",
+                protectedWindowNotice = "No active focused target window available (switch to the target app and try again).",
             )
         }
 
         val pkg = safeNodeOp("") { root.packageName?.toString().orEmpty() }
         val collected = ArrayList<IndexedScreenNode>(MAX_VISIBLE_NODES)
+        val pinnedTargets = ArrayList<PinnedUiTarget>(MAX_VISIBLE_NODES)
+        val sensitiveRects = ArrayList<Rect>()
         var skippedPasswords = 0
         var visited = 0
         val queue = ArrayDeque<AccessibilityNodeInfo>()
@@ -198,6 +237,10 @@ class OryonAccessibilityService : AccessibilityService() {
 
             if (isSensitivePasswordNode(node)) {
                 skippedPasswords++
+                val sensitiveRect = Rect()
+                if (safeNodeOp(false) { node.getBoundsInScreen(sensitiveRect); !sensitiveRect.isEmpty }) {
+                    sensitiveRects.add(Rect(sensitiveRect))
+                }
                 continue
             }
 
@@ -207,6 +250,7 @@ class OryonAccessibilityService : AccessibilityService() {
                 val scrollable = safeNodeOp(false) { node.isScrollable }
                 val editable = safeNodeOp(false) { node.isEditable }
                 val role = classifyNodeRole(node, clickable, editable, scrollable)
+                val viewId = safeNodeOp<String?>(null) { node.viewIdResourceName?.takeIf { it.isNotBlank() } }
 
                 val shouldInclude = when {
                     label.isNotEmpty() -> true
@@ -229,14 +273,31 @@ class OryonAccessibilityService : AccessibilityService() {
                                 !clickable
                         } == true
                         if (!duplicateAdjacent) {
+                            val idx = collected.size
+                            val nodePkg = safeNodeOp(pkg) {
+                                node.packageName?.toString()?.takeIf { it.isNotBlank() } ?: pkg
+                            }
                             collected.add(
                                 IndexedScreenNode(
-                                    index = collected.size,
+                                    index = idx,
                                     role = role,
                                     label = label,
-                                    bounds = rect,
+                                    bounds = Rect(rect),
                                     clickable = clickable,
                                     scrollable = scrollable,
+                                    editable = editable,
+                                    packageName = nodePkg,
+                                    viewIdResourceName = viewId,
+                                )
+                            )
+                            pinnedTargets.add(
+                                PinnedUiTarget(
+                                    index = idx,
+                                    packageName = nodePkg,
+                                    viewIdResourceName = viewId,
+                                    bounds = Rect(rect),
+                                    role = role,
+                                    label = label,
                                     editable = editable,
                                 )
                             )
@@ -252,44 +313,105 @@ class OryonAccessibilityService : AccessibilityService() {
             }
         }
 
-        latestSnapshot.set(collected)
+        latestSnapshotTargets.set(pinnedTargets)
         return ActiveScreenSnapshot(
             enabled = true,
             packageName = pkg,
             nodes = collected,
             skippedPasswordCount = skippedPasswords,
+            sensitiveRects = sensitiveRects,
         )
     }
 
-    fun performClickByIndex(index: Int): Boolean {
-        val target = latestSnapshot.get().getOrNull(index) ?: return false
+    fun verifyPinnedTarget(
+        index: Int,
+        requireEditable: Boolean = false,
+    ): Pair<PinnedUiTarget?, String?> {
+        val target = latestSnapshotTargets.get().getOrNull(index)
+            ?: return null to "No UI element at index $index in current snapshot. Read active screen first."
+
         val root = selectTargetWindowRoot()
-        if (root != null) {
-            val matched = findNodeMatchingBounds(root, target.bounds)
-            if (matched != null &&
-                !isSensitivePasswordNode(matched) &&
-                safeNodeOp(false) { refreshNodeIfSupported(matched) } &&
-                performActionUpChain(matched, AccessibilityNodeInfo.ACTION_CLICK)
-            ) {
-                return true
+            ?: return null to "No active focused target window available."
+
+        val activePkg = safeNodeOp("") { root.packageName?.toString().orEmpty() }
+        if (activePkg != target.packageName) {
+            return null to "Target app changed (TOCTOU blocked: expected ${target.packageName}, active ${activePkg.ifBlank { "unknown" }}). Re-read screen first."
+        }
+
+        val matched = findPinnedNode(root, target)
+            ?: return null to "Element [$index] no longer matches pinned identity/bounds. Refusing blind coordinate tap."
+
+        if (isSensitivePasswordNode(matched)) {
+            return null to "Blocked: target element [$index] is a password or sensitive field."
+        }
+
+        if (requireEditable) {
+            val editableNode = findEditableCandidate(matched)
+            if (editableNode == null || isSensitivePasswordNode(editableNode)) {
+                return null to "Blocked: element [$index] is not a non-sensitive editable field."
             }
         }
-        return safeNodeOp(false) {
-            dispatchTapGesture(target.bounds.centerX().toFloat(), target.bounds.centerY().toFloat())
+        return target to null
+    }
+
+    fun performClickByIndex(index: Int): Pair<Boolean, String> {
+        val target = latestSnapshotTargets.get().getOrNull(index)
+            ?: return false to "No UI element at index $index in current snapshot."
+
+        val root = selectTargetWindowRoot()
+            ?: return false to "No active focused target window available."
+
+        val activePkg = safeNodeOp("") { root.packageName?.toString().orEmpty() }
+        if (activePkg != target.packageName) {
+            return false to "Target app changed (TOCTOU blocked). Re-read screen first."
+        }
+
+        val matched = findPinnedNode(root, target)
+            ?: return false to "Element no longer matches pinned identity/bounds. Refusing blind coordinate tap."
+
+        if (isSensitivePasswordNode(matched)) {
+            return false to "Blocked: target element is a password or sensitive field."
+        }
+
+        val clicked = safeNodeOp(false) {
+            refreshNodeIfSupported(matched) && performActionUpChain(matched, AccessibilityNodeInfo.ACTION_CLICK)
+        }
+        return if (clicked) {
+            true to "Clicked verified node [$index] in ${target.packageName}."
+        } else {
+            false to "ACTION_CLICK rejected by target node [$index] (no coordinate fallback)."
         }
     }
 
-    fun performTypeTextByIndex(index: Int, text: String): Boolean {
-        val target = latestSnapshot.get().getOrNull(index) ?: return false
-        val root = selectTargetWindowRoot() ?: return false
-        val matched = findNodeMatchingBounds(root, target.bounds) ?: return false
-        if (isSensitivePasswordNode(matched)) return false
+    fun performTypeTextByIndex(index: Int, text: String): Pair<Boolean, String> {
+        val target = latestSnapshotTargets.get().getOrNull(index)
+            ?: return false to "No UI element at index $index in current snapshot."
 
-        val editableNode = findEditableCandidate(matched) ?: matched
-        if (isSensitivePasswordNode(editableNode)) return false
-        if (!safeNodeOp(false) { refreshNodeIfSupported(editableNode) }) return false
+        val root = selectTargetWindowRoot()
+            ?: return false to "No active focused target window available."
 
-        return safeNodeOp(false) {
+        val activePkg = safeNodeOp("") { root.packageName?.toString().orEmpty() }
+        if (activePkg != target.packageName) {
+            return false to "Target app changed (TOCTOU blocked). Re-read screen first."
+        }
+
+        val matched = findPinnedNode(root, target)
+            ?: return false to "Element no longer matches pinned identity/bounds. Refusing text input."
+
+        if (isSensitivePasswordNode(matched)) {
+            return false to "Blocked: target element is a password or sensitive field."
+        }
+
+        val editableNode = findEditableCandidate(matched)
+            ?: return false to "Element [$index] is not editable."
+        if (isSensitivePasswordNode(editableNode)) {
+            return false to "Blocked: target input is a password or sensitive field."
+        }
+        if (!safeNodeOp(false) { refreshNodeIfSupported(editableNode) }) {
+            return false to "Target input [$index] could not be refreshed."
+        }
+
+        val typed = safeNodeOp(false) {
             editableNode.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
             val args = Bundle().apply {
                 putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
@@ -300,6 +422,11 @@ class OryonAccessibilityService : AccessibilityService() {
             performActionUpChain(matched, AccessibilityNodeInfo.ACTION_CLICK)
             editableNode.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
             editableNode.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+        }
+        return if (typed) {
+            true to "Typed verified text into [$index] in ${target.packageName}."
+        } else {
+            false to "ACTION_SET_TEXT rejected by element [$index]."
         }
     }
 
@@ -329,7 +456,7 @@ class OryonAccessibilityService : AccessibilityService() {
         return null
     }
 
-    fun performScroll(direction: String): Boolean {
+    fun performScroll(direction: String): Pair<Boolean, String> {
         val dir = direction.trim().lowercase()
         val scrollAction = when (dir) {
             "up", "backward", "prev", "left" -> AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD
@@ -339,8 +466,10 @@ class OryonAccessibilityService : AccessibilityService() {
         if (root != null) {
             val scrollable = findFirstScrollableNode(root)
             if (scrollable != null && safeNodeOp(false) { scrollable.performAction(scrollAction) }) {
-                return true
+                return true to "Scrolled $dir via Accessibility node action."
             }
+        } else {
+            return false to "No active focused target window available to scroll."
         }
         val dm = resources.displayMetrics
         val w = dm.widthPixels.toFloat().coerceAtLeast(360f)
@@ -358,14 +487,25 @@ class OryonAccessibilityService : AccessibilityService() {
             lineTo(ex, ey)
         }
         val stroke = GestureDescription.StrokeDescription(path, 0L, 260L)
-        return safeNodeOp(false) {
+        val ok = safeNodeOp(false) {
             dispatchGesture(GestureDescription.Builder().addStroke(stroke).build(), null, null)
+        }
+        return if (ok) {
+            true to "Scrolled $dir on active screen."
+        } else {
+            false to "Screen could not scroll $dir."
         }
     }
 
-    fun performGlobalBack(): Boolean = safeNodeOp(false) { performGlobalAction(GLOBAL_ACTION_BACK) }
+    fun performGlobalBack(): Pair<Boolean, String> {
+        val ok = safeNodeOp(false) { performGlobalAction(GLOBAL_ACTION_BACK) }
+        return if (ok) true to "Pressed Android Back button." else false to "Global Back action failed."
+    }
 
-    fun performGlobalHome(): Boolean = safeNodeOp(false) { performGlobalAction(GLOBAL_ACTION_HOME) }
+    fun performGlobalHome(): Pair<Boolean, String> {
+        val ok = safeNodeOp(false) { performGlobalAction(GLOBAL_ACTION_HOME) }
+        return if (ok) true to "Returned to Android Home screen." else false to "Global Home action failed."
+    }
 
     private inline fun <T> safeNodeOp(fallback: T, block: () -> T): T =
         try {
@@ -387,23 +527,22 @@ class OryonAccessibilityService : AccessibilityService() {
             true
         }
 
-    private fun selectTargetWindowRoot(): AccessibilityNodeInfo? {
+    fun selectTargetWindowRoot(): AccessibilityNodeInfo? {
         val winList = safeNodeOp<List<AccessibilityWindowInfo>>(emptyList()) { windows.orEmpty() }
-        val otherVisibleAppWin = winList.firstOrNull { w ->
+        val activeWindow = winList.firstOrNull { win ->
             safeNodeOp(false) {
-                w.type == AccessibilityWindowInfo.TYPE_APPLICATION &&
-                    w.root?.packageName?.toString()?.let { it != packageName } == true
+                win.type == AccessibilityWindowInfo.TYPE_APPLICATION &&
+                    win.isActive &&
+                    win.isFocused &&
+                    win.root?.packageName?.toString()?.let { it != packageName } == true
             }
         }
-        if (otherVisibleAppWin != null) {
-            return safeNodeOp(null) { otherVisibleAppWin.root }
+        val activeRoot = safeNodeOp(null) { activeWindow?.root }
+        if (activeRoot != null) return activeRoot
+
+        return safeNodeOp(null) { rootInActiveWindow }?.takeIf { root ->
+            safeNodeOp(false) { root.packageName?.toString() != packageName }
         }
-        val activeAppWin = winList.firstOrNull { w ->
-            safeNodeOp(false) { w.type == AccessibilityWindowInfo.TYPE_APPLICATION && w.isActive }
-        } ?: winList.firstOrNull { w ->
-            safeNodeOp(false) { w.type == AccessibilityWindowInfo.TYPE_APPLICATION }
-        }
-        return safeNodeOp(null) { activeAppWin?.root } ?: safeNodeOp(null) { rootInActiveWindow }
     }
 
     private fun isSensitivePasswordNode(node: AccessibilityNodeInfo): Boolean = safeNodeOp(true) {
@@ -461,25 +600,33 @@ class OryonAccessibilityService : AccessibilityService() {
         }
     }
 
-    private fun findNodeMatchingBounds(
+    private fun findPinnedNode(
         root: AccessibilityNodeInfo,
-        targetBounds: Rect,
+        target: PinnedUiTarget,
     ): AccessibilityNodeInfo? {
+        val outRect = Rect()
         val queue = ArrayDeque<AccessibilityNodeInfo>()
         queue.addLast(root)
         var visited = 0
-        val temp = Rect()
         while (queue.isNotEmpty() && visited < MAX_TRAVERSAL_NODES) {
-            val cur = queue.removeFirst()
+            val node = queue.removeFirst()
             visited++
+            if (isSensitivePasswordNode(node)) continue
             val matches = safeNodeOp(false) {
-                cur.getBoundsInScreen(temp)
-                temp == targetBounds && cur.isVisibleToUser && refreshNodeIfSupported(cur)
+                if (!node.isVisibleToUser || !refreshNodeIfSupported(node)) {
+                    return@safeNodeOp false
+                }
+                node.getBoundsInScreen(outRect)
+                val nodePkg = node.packageName?.toString()?.takeIf { it.isNotBlank() }
+                val pkgMatches = nodePkg == null || nodePkg == target.packageName
+                val nodeId = node.viewIdResourceName?.takeIf { it.isNotBlank() }
+                val idMatches = target.viewIdResourceName == nodeId
+                pkgMatches && idMatches && outRect == target.bounds
             }
-            if (matches) return cur
-            val count = safeNodeOp(0) { cur.childCount }
+            if (matches) return node
+            val count = safeNodeOp(0) { node.childCount }
             for (i in 0 until count) {
-                safeNodeOp<AccessibilityNodeInfo?>(null) { cur.getChild(i) }?.let { queue.addLast(it) }
+                safeNodeOp<AccessibilityNodeInfo?>(null) { node.getChild(i) }?.let { queue.addLast(it) }
             }
         }
         return null
@@ -515,11 +662,5 @@ class OryonAccessibilityService : AccessibilityService() {
             cur = safeNodeOp<AccessibilityNodeInfo?>(null) { node.parent }
         }
         return false
-    }
-
-    private fun dispatchTapGesture(x: Float, y: Float): Boolean {
-        val path = Path().apply { moveTo(x, y) }
-        val stroke = GestureDescription.StrokeDescription(path, 0L, 50L)
-        return dispatchGesture(GestureDescription.Builder().addStroke(stroke).build(), null, null)
     }
 }

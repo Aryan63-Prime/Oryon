@@ -80,6 +80,7 @@ data class LiteRtInferenceConfig(
     val topP: Double = 0.95,
     val maxOutputTokens: Int = 1024,
     val systemPrompt: String = "",
+    val turnLanguageDirective: String = "",
     val thinkingEnabled: Boolean = false,
     val thinkingBudgetTokens: Int = 512,
     val speculativeDecoding: Boolean = false,
@@ -137,6 +138,26 @@ class NpuLiteRtEngine(private val context: Context) : AutoCloseable {
         private const val RECOVERY_COMPACT_TURNS = 4
         private const val HISTORY_TOKEN_BUDGET_RATIO = 0.70
         private const val PROACTIVE_COMPACT_RATIO = 0.85
+        private const val ESTIMATED_VISION_TOKENS = 280
+        private const val DEFAULT_ESTIMATED_AUDIO_TOKENS = 256
+
+        internal fun estimateMediaTokens(imagePath: String?, audioPath: String?): Int {
+            var total = 0
+            if (!imagePath.isNullOrBlank()) {
+                total += ESTIMATED_VISION_TOKENS
+            }
+            if (!audioPath.isNullOrBlank()) {
+                val bytes = runCatching { File(audioPath).length() }.getOrDefault(0L)
+                // 16 kHz mono 16-bit PCM WAV = 32,000 bytes/sec; ~25 tokens/sec bounded safely.
+                val est = if (bytes > 44L) {
+                    (((bytes - 44L) / 1280L).toInt()).coerceIn(64, 1024)
+                } else {
+                    DEFAULT_ESTIMATED_AUDIO_TOKENS
+                }
+                total += est
+            }
+            return total
+        }
 
         internal fun estimateTokenCount(text: String): Int {
             val trimmed = text.trim()
@@ -225,6 +246,11 @@ class NpuLiteRtEngine(private val context: Context) : AutoCloseable {
         Thread(runnable, "oryon-litert-npu").apply {
             isDaemon = true
             executorThread.set(this)
+        }
+    }
+    private val cancelExecutor: ExecutorService = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "oryon-litert-cancel").apply {
+            isDaemon = true
         }
     }
     private val npuDispatcher: ExecutorCoroutineDispatcher = executor.asCoroutineDispatcher()
@@ -492,8 +518,11 @@ class NpuLiteRtEngine(private val context: Context) : AutoCloseable {
                     }
 
                     val sysText = resolveSystemPromptForConfig(activeCapabilities, cleanConfig)
+                    val mediaTokens = estimateMediaTokens(imagePath, audioPath)
                     val toolsToggleChanged = cleanConfig.toolsEnabled != activeConversationConfig.toolsEnabled
-                    val proactiveOverflow = cumulativeSessionTokens + estimateTokenCount(prompt) + maxOut >
+                    val languageDirectiveChanged = cleanConfig.turnLanguageDirective.trim() !=
+                        activeConversationConfig.turnLanguageDirective.trim()
+                    val proactiveOverflow = cumulativeSessionTokens + estimateTokenCount(prompt) + mediaTokens + maxOut >
                         (configuredMaxNumTokens * PROACTIVE_COMPACT_RATIO).toInt()
 
                     var conv = conversation
@@ -506,6 +535,7 @@ class NpuLiteRtEngine(private val context: Context) : AutoCloseable {
                         needsHistoryResync ||
                         forceHistoryResync ||
                         toolsToggleChanged ||
+                        languageDirectiveChanged ||
                         proactiveOverflow ||
                         (!hasConversationTurns && recentHistory.isNotEmpty())
 
@@ -544,6 +574,7 @@ class NpuLiteRtEngine(private val context: Context) : AutoCloseable {
                                     history = seedHistory,
                                     sysText = sysText,
                                     promptText = prompt,
+                                    mediaTokens = mediaTokens,
                                     maxTurnsCap = seedCap,
                                 )
                                 conv = seeded.first
@@ -707,6 +738,7 @@ class NpuLiteRtEngine(private val context: Context) : AutoCloseable {
                         cumulativeSessionTokens = estimateTokenCount(sysText)
                     } else {
                         cumulativeSessionTokens += estimateTokenCount(prompt) +
+                            mediaTokens +
                             estimateTokenCount(rawBuf.toString()) +
                             estimateTokenCount(thoughtBuf.toString()) + 8
                     }
@@ -789,10 +821,10 @@ class NpuLiteRtEngine(private val context: Context) : AutoCloseable {
         stateRef.compareAndSet(EngineLifecycleState.GENERATING, EngineLifecycleState.CANCELLING)
         phoneTools.cancelAllPendingConfirmations()
         if (closed.get()) return
+        val conv = activeConversationRef.get() ?: return
         runCatching {
-            executor.execute {
-                val conv = activeConversationRef.get()
-                if (conv != null && conv.isAlive) {
+            cancelExecutor.execute {
+                if (conv.isAlive) {
                     runCatching { conv.cancelProcess() }
                 }
             }
@@ -835,6 +867,54 @@ class NpuLiteRtEngine(private val context: Context) : AutoCloseable {
     }
 
     /**
+     * Best-effort predictive session pre-warming driven by [PredictivePrefillController]
+     * when idle and within [SiliconThermalTier.OPTIMAL]. Never blocks active loads/generation.
+     */
+    suspend fun prewarmConversation(
+        recentHistory: List<LiteRtHistoryTurn> = emptyList(),
+        inferenceConfig: LiteRtInferenceConfig = targetConfig,
+    ): Boolean {
+        if (closed.get() || !isLoaded) return false
+        if (!opMutex.tryLock()) return false
+        return try {
+            withContext(npuDispatcher) {
+                if (closed.get() || !loaded.get()) return@withContext false
+                val eng = engine ?: return@withContext false
+                if (!eng.isInitialized()) return@withContext false
+
+                val cleanConfig = sanitizeConfig(inferenceConfig)
+                val alreadyWarm = conversation?.isAlive == true &&
+                    !needsHistoryResync &&
+                    cleanConfig.turnLanguageDirective == activeConversationConfig.turnLanguageDirective &&
+                    cleanConfig.toolsEnabled == activeConversationConfig.toolsEnabled &&
+                    cleanConfig.systemPrompt == activeConversationConfig.systemPrompt
+                if (alreadyWarm) return@withContext true
+
+                val sysText = resolveSystemPromptForConfig(activeCapabilities, cleanConfig)
+                seedConversationWithBudgetOnExecutor(
+                    eng = eng,
+                    capabilities = activeCapabilities,
+                    config = cleanConfig,
+                    history = recentHistory,
+                    sysText = sysText,
+                    promptText = "",
+                    mediaTokens = 0,
+                    maxTurnsCap = MAX_RESYNC_TURNS,
+                )
+                targetConfig = cleanConfig
+                stateRef.set(EngineLifecycleState.READY)
+                true
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Throwable) {
+            false
+        } finally {
+            opMutex.unlock()
+        }
+    }
+
+    /**
      * Invalidates active native conversation state so restoring a saved [ChatSession]
      * cleanly re-hydrates `initialMessages` on the very next turn.
      */
@@ -872,9 +952,20 @@ class NpuLiteRtEngine(private val context: Context) : AutoCloseable {
         stateRef.set(EngineLifecycleState.UNLOADED)
         phoneTools.cancelAllPendingConfirmations()
         activeGenerateJob.getAndSet(null)?.cancel()
+        val activeConv = activeConversationRef.get()
+        if (activeConv != null) {
+            runCatching {
+                cancelExecutor.execute {
+                    if (activeConv.isAlive) {
+                        runCatching { activeConv.cancelProcess() }
+                    }
+                }
+            }
+        }
         if (Thread.currentThread() === executorThread.get()) {
             releaseResourcesOnExecutor()
             executor.shutdown()
+            cancelExecutor.shutdown()
             return
         }
         runCatching {
@@ -885,9 +976,11 @@ class NpuLiteRtEngine(private val context: Context) : AutoCloseable {
                 }
                 releaseResourcesOnExecutor()
                 executor.shutdown()
+                cancelExecutor.shutdown()
             }
         }.onFailure {
             executor.shutdown()
+            cancelExecutor.shutdown()
         }
     }
 
@@ -954,14 +1047,12 @@ class NpuLiteRtEngine(private val context: Context) : AutoCloseable {
             setLastModified(System.currentTimeMillis())
         }
 
-        // Prune stale model caches only when switching to a different model folder,
-        // and clean any legacy flat cache files from earlier versions.
+        // Prune stale model cache subdirectories (including orphaned folders from prior app runs)
+        // and clean any legacy flat cache files.
         cacheRoot.listFiles()?.forEach { entry ->
             if (entry.name != folderName) {
                 if (entry.isDirectory) {
-                    if (activeCacheKey != null && activeCacheKey != cacheKey) {
-                        entry.deleteRecursively()
-                    }
+                    entry.deleteRecursively()
                 } else {
                     entry.delete()
                 }
@@ -1153,9 +1244,18 @@ class NpuLiteRtEngine(private val context: Context) : AutoCloseable {
         val useNativeTools = capabilities.supportsFunctionCalling && config.toolsEnabled
         val useReActPrompt = !capabilities.supportsFunctionCalling && config.toolsEnabled
         return when {
-            useNativeTools -> PromptReActAgent.combineNativeAgentPrompt(config.systemPrompt)
-            useReActPrompt -> PromptReActAgent.combineReActPrompt(config.systemPrompt)
-            else -> PromptReActAgent.combineChatPrompt(config.systemPrompt)
+            useNativeTools -> PromptReActAgent.combineNativeAgentPrompt(
+                config.systemPrompt,
+                config.turnLanguageDirective,
+            )
+            useReActPrompt -> PromptReActAgent.combineReActPrompt(
+                config.systemPrompt,
+                config.turnLanguageDirective,
+            )
+            else -> PromptReActAgent.combineChatPrompt(
+                config.systemPrompt,
+                config.turnLanguageDirective,
+            )
         }
     }
 
@@ -1166,11 +1266,13 @@ class NpuLiteRtEngine(private val context: Context) : AutoCloseable {
         history: List<LiteRtHistoryTurn>,
         sysText: String,
         promptText: String,
+        mediaTokens: Int,
         maxTurnsCap: Int,
     ): Pair<Conversation, String> {
         closeConversationOnExecutor()
         val reservedTokens = estimateTokenCount(sysText) +
             estimateTokenCount(promptText) +
+            mediaTokens +
             config.maxOutputTokens.coerceAtMost(1024)
         val trimmed = trimHistoryToTokenBudget(
             history = history,
@@ -1296,7 +1398,12 @@ class NpuLiteRtEngine(private val context: Context) : AutoCloseable {
             }
             // Fallback to Prompt ReAct mode if native ToolSet template setup rejects
             val reactSys = Contents.of(
-                Content.Text(PromptReActAgent.combineReActPrompt(config.systemPrompt))
+                Content.Text(
+                    PromptReActAgent.combineReActPrompt(
+                        config.systemPrompt,
+                        config.turnLanguageDirective,
+                    )
+                )
             )
             return eng.createConversation(
                 ConversationConfig(

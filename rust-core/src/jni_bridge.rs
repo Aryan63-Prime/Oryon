@@ -69,13 +69,22 @@ fn remove_slot(handle: jlong) -> Option<EngineSlot> {
     handle_table().lock().ok()?.remove(&handle)
 }
 
+fn clear_pending_jni_exception(env: &mut JNIEnv) {
+    if env.exception_check().unwrap_or(false) {
+        let _ = env.exception_clear();
+    }
+}
+
 fn jstring_or_empty(env: &mut JNIEnv, text: &str) -> jstring {
+    clear_pending_jni_exception(env);
     match env.new_string(text) {
         Ok(s) => s.into_raw(),
-        Err(_) => env
-            .new_string("")
-            .map(|s| s.into_raw())
-            .unwrap_or(std::ptr::null_mut()),
+        Err(_) => {
+            clear_pending_jni_exception(env);
+            env.new_string("")
+                .map(|s| s.into_raw())
+                .unwrap_or(std::ptr::null_mut())
+        }
     }
 }
 
@@ -96,7 +105,8 @@ pub extern "system" fn Java_com_oryon_ai_OryonEngine_nativeProbeHardware(
         let dir: String = env
             .get_string(&native_lib_dir)
             .map(|s| s.into())
-            .unwrap_or_default();
+            .unwrap_or_else(|_| String::new());
+        clear_pending_jni_exception(&mut env);
         probe_hardware(&dir).active_backend.to_string()
     }))
     .unwrap_or_else(|_| "CPU: ARM64 NEON".to_string());
@@ -115,16 +125,21 @@ pub extern "system" fn Java_com_oryon_ai_OryonEngine_nativeLoadModel(
     catch_unwind(AssertUnwindSafe(|| {
         let m_path: String = match env.get_string(&model_path) {
             Ok(s) => s.into(),
-            Err(_) => return 0,
+            Err(_) => {
+                clear_pending_jni_exception(&mut env);
+                return 0;
+            }
         };
         let t_path: String = env
             .get_string(&tokenizer_path)
             .map(|s| s.into())
             .unwrap_or_default();
+        clear_pending_jni_exception(&mut env);
         let lib_dir: String = env
             .get_string(&native_lib_dir)
             .map(|s| s.into())
             .unwrap_or_default();
+        clear_pending_jni_exception(&mut env);
 
         let safe_max_ctx = if max_ctx <= 0 {
             256
@@ -181,11 +196,12 @@ pub extern "system" fn Java_com_oryon_ai_OryonEngine_nativeLoadModel(
 
 #[no_mangle]
 pub extern "system" fn Java_com_oryon_ai_OryonEngine_nativeModelInfo(
-    env: JNIEnv,
+    mut env: JNIEnv,
     _class: JClass,
     handle: jlong,
 ) -> jstring {
     catch_unwind(AssertUnwindSafe(|| {
+        clear_pending_jni_exception(&mut env);
         let Some(slot) = get_slot(handle) else {
             return std::ptr::null_mut();
         };
@@ -194,7 +210,10 @@ pub extern "system" fn Java_com_oryon_ai_OryonEngine_nativeModelInfo(
         };
         env.new_string(&eng.backend_info)
             .map(|s| s.into_raw())
-            .unwrap_or(std::ptr::null_mut())
+            .unwrap_or_else(|_| {
+                clear_pending_jni_exception(&mut env);
+                std::ptr::null_mut()
+            })
     }))
     .unwrap_or(std::ptr::null_mut())
 }
@@ -286,7 +305,10 @@ pub extern "system" fn Java_com_oryon_ai_OryonEngine_nativeGenerate(
         let eng = &mut *eng_guard;
         let prompt_str: String = match env.get_string(&prompt) {
             Ok(s) => s.into(),
-            Err(_) => return None,
+            Err(_) => {
+                clear_pending_jni_exception(&mut env);
+                return None;
+            }
         };
 
         let n_threads = if threads <= 0 { 1 } else { (threads as usize).clamp(1, 8) };
@@ -406,6 +428,7 @@ pub extern "system" fn Java_com_oryon_ai_OryonEngine_nativeGenerate(
                 .is_ok()
                 && !env.exception_check().unwrap_or(true);
             if !callback_ok {
+                clear_pending_jni_exception(&mut env);
                 break;
             }
 
@@ -455,16 +478,23 @@ pub extern "system" fn Java_com_oryon_ai_OryonEngine_nativeGenerate(
         ))
     }));
 
+    clear_pending_jni_exception(&mut env);
     match result_text {
         Ok(Some(stats)) => env
             .new_string(stats)
             .map(|s| s.into_raw())
-            .unwrap_or(std::ptr::null_mut()),
+            .unwrap_or_else(|_| {
+                clear_pending_jni_exception(&mut env);
+                std::ptr::null_mut()
+            }),
         Ok(None) => std::ptr::null_mut(),
         Err(_) => env
             .new_string("0 tokens | error: native panic recovered")
             .map(|s| s.into_raw())
-            .unwrap_or(std::ptr::null_mut()),
+            .unwrap_or_else(|_| {
+                clear_pending_jni_exception(&mut env);
+                std::ptr::null_mut()
+            }),
     }
 }
 
@@ -530,6 +560,7 @@ mod tests {
             rms_eps: 1e-5,
             tied_embeddings: true,
             add_bos: false,
+            head_dim_override: None,
         };
         let state = RunState::try_new(&cfg).unwrap();
         let eye = |r: usize, c: usize| WeightMatrix::F32 {

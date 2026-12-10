@@ -63,15 +63,20 @@ pub struct ModelConfig {
     pub rms_eps: f32,
     pub tied_embeddings: bool,
     pub add_bos: bool,
+    pub head_dim_override: Option<usize>,
 }
 
 impl ModelConfig {
     pub fn head_dim(&self) -> usize {
-        self.dim / self.n_heads
+        self.head_dim_override.unwrap_or_else(|| self.dim / self.n_heads)
+    }
+
+    pub fn q_dim(&self) -> usize {
+        self.n_heads.saturating_mul(self.head_dim())
     }
 
     pub fn kv_dim(&self) -> usize {
-        self.n_kv_heads * self.head_dim()
+        self.n_kv_heads.saturating_mul(self.head_dim())
     }
 
     pub fn validate(&self) -> io::Result<()> {
@@ -97,13 +102,37 @@ impl ModelConfig {
                 "Model dimensions, layer counts, head counts, or context length out of bounds",
             ));
         }
-        if self.dim % self.n_heads != 0 || self.n_heads % self.n_kv_heads != 0 {
+        if self.n_heads % self.n_kv_heads != 0 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "Invalid GQA head configuration",
             ));
         }
-        let head_dim = self.head_dim();
+        let head_dim = match self.head_dim_override {
+            Some(hd) => {
+                if hd == 0 || hd > MAX_DIM {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "Invalid key_length head_dim",
+                    ));
+                }
+                hd
+            }
+            None => {
+                if self.dim % self.n_heads != 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "Invalid GQA head configuration",
+                    ));
+                }
+                self.dim / self.n_heads
+            }
+        };
+        let q_dim = self
+            .n_heads
+            .checked_mul(head_dim)
+            .filter(|&q| q > 0 && q <= MAX_DIM * 2)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Attention q_dim out of bounds"))?;
         if head_dim < 2 || head_dim % 2 != 0 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -119,11 +148,11 @@ impl ModelConfig {
             ));
         }
         if self.quant_type != QuantType::F32
-            && (self.dim % 32 != 0 || self.hidden_dim % 32 != 0)
+            && (self.dim % 32 != 0 || self.hidden_dim % 32 != 0 || q_dim % 32 != 0)
         {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                "Quantized models require dim and hidden_dim to be multiples of 32",
+                "Quantized models require dim, q_dim, and hidden_dim to be multiples of 32",
             ));
         }
         self.checked_runstate_bytes()?;
@@ -131,6 +160,8 @@ impl ModelConfig {
     }
 
     pub fn checked_runstate_bytes(&self) -> io::Result<usize> {
+        let q_dim = self.q_dim();
+        let xb_dim = self.dim.max(q_dim);
         let kv_dim = self.kv_dim();
         let kv_elems = self
             .n_layers
@@ -149,10 +180,12 @@ impl ModelConfig {
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Attention buffer size overflow"))?;
         let f32_elems = self
             .dim
-            .saturating_mul(4)
-            .checked_add(kv_dim.saturating_mul(2))
+            .checked_mul(2)
+            .and_then(|v| v.checked_add(xb_dim))
+            .and_then(|v| v.checked_add(q_dim))
+            .and_then(|v| v.checked_add(kv_dim.checked_mul(2)?))
             .and_then(|v| v.checked_add(att_elems))
-            .and_then(|v| v.checked_add(self.hidden_dim.saturating_mul(2)))
+            .and_then(|v| v.checked_add(self.hidden_dim.checked_mul(2)?))
             .and_then(|v| v.checked_add(self.vocab_size))
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "RunState size overflow"))?;
         let kv_bytes = kv_elems
@@ -173,6 +206,10 @@ impl ModelConfig {
     }
 
     pub fn read_from<R: Read>(r: &mut R) -> io::Result<Self> {
+        Self::read_from_with_cap(r, 0)
+    }
+
+    pub fn read_from_with_cap<R: Read>(r: &mut R, max_seq_cap: usize) -> io::Result<Self> {
         let mut buf = [0u8; HEADER_SIZE];
         r.read_exact(&mut buf)?;
         if &buf[0..4] != MAGIC {
@@ -188,6 +225,12 @@ impl ModelConfig {
                 format!("Unsupported checkpoint version: {}", version),
             ));
         }
+        let raw_seq = u32::from_le_bytes(buf[36..40].try_into().unwrap()) as usize;
+        let capped_seq = if max_seq_cap > 0 {
+            raw_seq.min(max_seq_cap)
+        } else {
+            raw_seq
+        };
         let cfg = Self {
             quant_type: QuantType::from_u32(u32::from_le_bytes(buf[8..12].try_into().unwrap()))?,
             vocab_size: u32::from_le_bytes(buf[12..16].try_into().unwrap()) as usize,
@@ -196,11 +239,12 @@ impl ModelConfig {
             n_layers: u32::from_le_bytes(buf[24..28].try_into().unwrap()) as usize,
             n_heads: u32::from_le_bytes(buf[28..32].try_into().unwrap()) as usize,
             n_kv_heads: u32::from_le_bytes(buf[32..36].try_into().unwrap()) as usize,
-            max_seq_len: u32::from_le_bytes(buf[36..40].try_into().unwrap()) as usize,
+            max_seq_len: capped_seq,
             rope_theta: f32::from_le_bytes(buf[40..44].try_into().unwrap()),
             rms_eps: f32::from_le_bytes(buf[44..48].try_into().unwrap()),
             tied_embeddings: u32::from_le_bytes(buf[48..52].try_into().unwrap()) != 0,
             add_bos: false,
+            head_dim_override: None,
         };
         cfg.validate()?;
         Ok(cfg)
@@ -208,15 +252,15 @@ impl ModelConfig {
 
     pub fn param_count(&self) -> usize {
         let emb = self.vocab_size.saturating_mul(self.dim);
-        let d2 = self.dim.saturating_mul(self.dim);
+        let qd = self.q_dim().saturating_mul(self.dim);
         let kvd = self.kv_dim().saturating_mul(self.dim);
         let hd = self.hidden_dim.saturating_mul(self.dim);
         let per_layer = self
             .dim
-            .saturating_add(d2)
+            .saturating_add(qd)
             .saturating_add(kvd)
             .saturating_add(kvd)
-            .saturating_add(d2)
+            .saturating_add(qd)
             .saturating_add(self.dim)
             .saturating_add(hd)
             .saturating_add(hd)
@@ -246,6 +290,7 @@ mod tests {
             rms_eps: 1e-5,
             tied_embeddings: true,
             add_bos: false,
+            head_dim_override: None,
         }
     }
 
@@ -271,5 +316,27 @@ mod tests {
         c.hidden_dim = 8192;
         c.max_seq_len = 131072; // Exceeds 4 GiB RunState budget
         assert!(c.validate().is_err());
+    }
+
+    #[test]
+    fn read_from_with_cap_clamps_before_runstate_budget_validation() {
+        let mut hdr = vec![0u8; HEADER_SIZE];
+        hdr[0..4].copy_from_slice(MAGIC);
+        hdr[4..8].copy_from_slice(&VERSION.to_le_bytes());
+        hdr[8..12].copy_from_slice(&1u32.to_le_bytes()); // Q8_0
+        hdr[12..16].copy_from_slice(&384u32.to_le_bytes()); // vocab
+        hdr[16..20].copy_from_slice(&4096u32.to_le_bytes()); // dim
+        hdr[20..24].copy_from_slice(&8192u32.to_le_bytes()); // hidden
+        hdr[24..28].copy_from_slice(&64u32.to_le_bytes()); // n_layers
+        hdr[28..32].copy_from_slice(&32u32.to_le_bytes()); // n_heads
+        hdr[32..36].copy_from_slice(&32u32.to_le_bytes()); // n_kv_heads
+        hdr[36..40].copy_from_slice(&131072u32.to_le_bytes()); // raw seq > 4 GiB
+        hdr[40..44].copy_from_slice(&10000.0f32.to_le_bytes());
+        hdr[44..48].copy_from_slice(&1e-5f32.to_le_bytes());
+        hdr[48..52].copy_from_slice(&1u32.to_le_bytes());
+
+        assert!(ModelConfig::read_from(&mut &hdr[..]).is_err());
+        let capped = ModelConfig::read_from_with_cap(&mut &hdr[..], 256).expect("capped header succeeds");
+        assert_eq!(capped.max_seq_len, 256);
     }
 }

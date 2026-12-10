@@ -64,6 +64,7 @@ interface AgentExecutionListener {
     fun onDismissPhoneConfirmation(actionId: String)
     fun onAccessibilityOnboardingNeeded()
     fun onVerifiedChangeRecorded(change: VerifiedChangeRecord)
+    fun onVerifiedToolExecuted(spec: ToolDispatchSpec) {}
 }
 
 interface OryonToolHandler {

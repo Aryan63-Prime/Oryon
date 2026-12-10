@@ -61,6 +61,8 @@ import androidx.compose.ui.unit.sp
 import com.oryon.ai.R
 import com.oryon.ai.agent.VerifiedChangeRecord
 import com.oryon.ai.agent.undoActionLabel
+import com.oryon.ai.server.EdgeServerAuth
+import com.oryon.ai.server.LocalEdgeServer
 import com.oryon.ai.ui.components.ChatSession
 import com.oryon.ai.ui.components.SessionStatus
 import com.oryon.ai.ui.theme.LocalOryonComfort
@@ -637,9 +639,22 @@ private fun ChatSessionCard(
 fun ComfortAndAccessScreen(
     comfortState: OryonComfortState,
     accessibilityEnabled: Boolean,
+    memoryCount: Int,
+    notificationIndexingEnabled: Boolean,
+    notificationListenerGranted: Boolean,
+    edgeServerRunning: Boolean,
+    edgeServerPort: Int,
+    edgeAllowLan: Boolean,
+    edgeBearerToken: String,
     accentColor: Color,
     onToggleReduceMotion: (Boolean) -> Unit,
     onToggleReduceTransparency: (Boolean) -> Unit,
+    onToggleNotificationIndexing: (Boolean) -> Unit,
+    onWipeAllMemories: () -> Unit,
+    onToggleEdgeServer: (Boolean) -> Unit,
+    onToggleEdgeAllowLan: (Boolean) -> Unit,
+    onRotateEdgeToken: () -> Unit,
+    onCopyText: (label: String, text: String) -> Unit,
     onOpenAndroidDisplaySettings: () -> Unit,
     onOpenAccessibilityOnboarding: () -> Unit,
     onRestoreDefaults: () -> Unit,
@@ -867,6 +882,293 @@ fun ComfortAndAccessScreen(
                         .padding(top = 4.dp)
                         .size(20.dp),
                 )
+            }
+
+            Spacer(modifier = Modifier.height(14.dp))
+
+            // Encrypted Second Brain Memory card
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(24.dp))
+                    .background(OryonColors.Card)
+                    .border(BorderStroke(1.dp, OryonColors.BorderSubtle), RoundedCornerShape(24.dp))
+                    .padding(horizontal = 19.dp, vertical = 18.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Text(
+                        text = "Second Brain Memory",
+                        color = OryonColors.Primary,
+                        fontSize = 16.sp,
+                        fontWeight = FontWeight.Medium,
+                    )
+                    Text(
+                        text = if (memoryCount == 1) "1 encrypted note" else "$memoryCount encrypted",
+                        color = accentColor,
+                        fontSize = 11.sp,
+                        fontFamily = FontFamily.Monospace,
+                    )
+                }
+                Spacer(modifier = Modifier.height(4.dp))
+                Text(
+                    text = "Hardware Keystore AES-256-GCM · Banking/UPI/OTPs excluded.",
+                    color = OryonColors.Secondary,
+                    fontSize = 12.5.sp,
+                    lineHeight = 18.sp,
+                )
+
+                Spacer(modifier = Modifier.height(16.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.Top,
+                ) {
+                    Column(modifier = Modifier.weight(1f).padding(end = 14.dp)) {
+                        Text(
+                            text = "Notification Indexing",
+                            color = OryonColors.Primary,
+                            fontSize = 14.5.sp,
+                            fontWeight = FontWeight.Medium,
+                        )
+                        Spacer(modifier = Modifier.height(4.dp))
+                        Text(
+                            text = when {
+                                notificationIndexingEnabled && notificationListenerGranted ->
+                                    "Active · Filtering & indexing non-sensitive alerts."
+                                notificationIndexingEnabled ->
+                                    "Tap to grant Notification Access in Android settings."
+                                else ->
+                                    "Off by default · Opt in to remember deliveries & reminders."
+                            },
+                            color = if (notificationIndexingEnabled) accentColor else OryonColors.Secondary,
+                            fontSize = 12.5.sp,
+                            lineHeight = 18.sp,
+                        )
+                    }
+                    OryonComfortSwitch(
+                        checked = notificationIndexingEnabled,
+                        onCheckedChange = onToggleNotificationIndexing,
+                    )
+                }
+
+                Spacer(modifier = Modifier.height(14.dp))
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(44.dp)
+                        .alpha(if (memoryCount > 0) 1f else 0.45f)
+                        .clip(RoundedCornerShape(18.dp))
+                        .background(OryonColors.GlassInset)
+                        .border(
+                            BorderStroke(
+                                1.dp,
+                                if (memoryCount > 0) OryonColors.ErrorRed.copy(alpha = 0.45f) else OryonColors.BorderSubtle,
+                            ),
+                            RoundedCornerShape(18.dp),
+                        )
+                        .clickable(enabled = memoryCount > 0, onClick = onWipeAllMemories),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = if (memoryCount > 0) "Wipe All Memories ($memoryCount)" else "Wipe All Memories",
+                        color = if (memoryCount > 0) OryonColors.ErrorRed else OryonColors.Muted,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Medium,
+                    )
+                }
+            }
+
+            Spacer(modifier = Modifier.height(14.dp))
+
+            // Authenticated Local OpenAI + Read-Only MCP Edge Server card (OFF by default)
+            val displayPort = if (edgeServerPort > 0) edgeServerPort else LocalEdgeServer.DEFAULT_PORT
+            val bindHost = if (edgeAllowLan) "0.0.0.0" else "127.0.0.1"
+            val sampleHost = if (edgeAllowLan) "<phone-lan-ip>" else "127.0.0.1"
+            val curlSample = "curl -s http://$sampleHost:$displayPort/v1/models -H \"Authorization: Bearer $edgeBearerToken\""
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(24.dp))
+                    .background(OryonColors.Card)
+                    .border(BorderStroke(1.dp, OryonColors.BorderSubtle), RoundedCornerShape(24.dp))
+                    .padding(horizontal = 19.dp, vertical = 18.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Text(
+                        text = "Local Edge Server",
+                        color = OryonColors.Primary,
+                        fontSize = 16.sp,
+                        fontWeight = FontWeight.Medium,
+                    )
+                    Text(
+                        text = if (edgeServerRunning) "$bindHost:$displayPort" else "Stopped",
+                        color = if (edgeServerRunning) accentColor else OryonColors.Muted,
+                        fontSize = 11.sp,
+                        fontFamily = FontFamily.Monospace,
+                    )
+                }
+                Spacer(modifier = Modifier.height(4.dp))
+                Text(
+                    text = "OpenAI + read-only MCP node · Bearer auth required · No mutating actions.",
+                    color = OryonColors.Secondary,
+                    fontSize = 12.5.sp,
+                    lineHeight = 18.sp,
+                )
+
+                Spacer(modifier = Modifier.height(14.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(modifier = Modifier.weight(1f).padding(end = 14.dp)) {
+                        Text(
+                            text = if (edgeServerRunning) "Server Active" else "Enable Edge Server",
+                            color = OryonColors.Primary,
+                            fontSize = 14.5.sp,
+                            fontWeight = FontWeight.Medium,
+                        )
+                        Text(
+                            text = if (edgeServerRunning) {
+                                "Serving /v1/models, /v1/chat/completions & read-only MCP"
+                            } else {
+                                "Off by default · binds loopback 127.0.0.1:$displayPort"
+                            },
+                            color = OryonColors.Secondary,
+                            fontSize = 12.sp,
+                            lineHeight = 17.sp,
+                        )
+                    }
+                    OryonComfortSwitch(
+                        checked = edgeServerRunning,
+                        onCheckedChange = onToggleEdgeServer,
+                    )
+                }
+
+                Spacer(modifier = Modifier.height(14.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    listOf(
+                        false to "Loopback 127.0.0.1",
+                        true to "LAN 0.0.0.0",
+                    ).forEach { (lanFlag, label) ->
+                        val active = edgeAllowLan == lanFlag
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(if (active) accentColor.copy(alpha = 0.14f) else OryonColors.GlassInset)
+                                .border(
+                                    BorderStroke(
+                                        1.dp,
+                                        if (active) accentColor.copy(alpha = 0.55f) else OryonColors.BorderSubtle,
+                                    ),
+                                    RoundedCornerShape(14.dp),
+                                )
+                                .clickable { onToggleEdgeAllowLan(lanFlag) }
+                                .padding(horizontal = 10.dp, vertical = 8.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = label,
+                                color = if (active) OryonColors.Primary else OryonColors.Secondary,
+                                fontSize = 11.5.sp,
+                                fontWeight = if (active) FontWeight.Medium else FontWeight.Normal,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(14.dp))
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(OryonColors.GlassInset)
+                        .border(BorderStroke(1.dp, OryonColors.BorderSubtle), RoundedCornerShape(14.dp))
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "BEARER TOKEN",
+                                color = OryonColors.Muted,
+                                fontSize = 9.5.sp,
+                                letterSpacing = 1.1.sp,
+                            )
+                            Text(
+                                text = EdgeServerAuth.maskToken(edgeBearerToken),
+                                color = OryonColors.Primary,
+                                fontSize = 12.sp,
+                                fontFamily = FontFamily.Monospace,
+                            )
+                        }
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(OryonColors.Card)
+                                    .border(BorderStroke(1.dp, OryonColors.BorderSubtle), RoundedCornerShape(12.dp))
+                                    .clickable { onCopyText("Bearer token", edgeBearerToken) }
+                                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                            ) {
+                                Text("Copy", color = OryonColors.Primary, fontSize = 11.sp)
+                            }
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(OryonColors.Card)
+                                    .border(
+                                        BorderStroke(1.dp, accentColor.copy(alpha = 0.45f)),
+                                        RoundedCornerShape(12.dp),
+                                    )
+                                    .clickable(onClick = onRotateEdgeToken)
+                                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                            ) {
+                                Text("Rotate", color = accentColor, fontSize = 11.sp, fontWeight = FontWeight.Medium)
+                            }
+                        }
+                    }
+
+                    Text(
+                        text = curlSample.replace(edgeBearerToken, EdgeServerAuth.maskToken(edgeBearerToken)),
+                        color = OryonColors.Secondary,
+                        fontSize = 10.5.sp,
+                        fontFamily = FontFamily.Monospace,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(OryonColors.Card)
+                            .border(BorderStroke(1.dp, OryonColors.BorderSubtle), RoundedCornerShape(12.dp))
+                            .clickable { onCopyText("curl snippet", curlSample) }
+                            .padding(horizontal = 10.dp, vertical = 6.dp),
+                    ) {
+                        Text(
+                            text = "Copy curl test command",
+                            color = OryonColors.Primary,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Medium,
+                        )
+                    }
+                }
             }
 
             Spacer(modifier = Modifier.height(22.dp))

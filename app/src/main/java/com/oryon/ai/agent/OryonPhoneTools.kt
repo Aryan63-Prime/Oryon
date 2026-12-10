@@ -16,6 +16,7 @@ import android.net.Uri
 import android.os.BatteryManager
 import android.os.Build
 import android.os.PowerManager
+import android.os.Process
 import android.os.StatFs
 import android.provider.AlarmClock
 import android.provider.Settings
@@ -133,27 +134,25 @@ class OryonPhoneTools(private val context: Context) : ToolSet {
                     if (hour == null || minute == null) {
                         return Result.failure(IllegalStateException("Alarm time metadata missing"))
                     }
-                    val silentDismiss = runCatching {
-                        val dismissIntent = Intent(AlarmClock.ACTION_DISMISS_ALARM).apply {
-                            putExtra(AlarmClock.EXTRA_ALARM_SEARCH_MODE, AlarmClock.ALARM_SEARCH_MODE_TIME)
-                            putExtra(AlarmClock.EXTRA_HOUR, hour)
-                            putExtra(AlarmClock.EXTRA_MINUTES, minute)
-                            if (!record.alarmLabel.isNullOrBlank()) {
-                                putExtra(AlarmClock.EXTRA_MESSAGE, record.alarmLabel)
-                            }
-                            putExtra(AlarmClock.EXTRA_SKIP_UI, true)
-                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    val dismissIntent = Intent(AlarmClock.ACTION_DISMISS_ALARM).apply {
+                        putExtra(AlarmClock.EXTRA_ALARM_SEARCH_MODE, AlarmClock.ALARM_SEARCH_MODE_TIME)
+                        putExtra(AlarmClock.EXTRA_HOUR, hour)
+                        putExtra(AlarmClock.EXTRA_MINUTES, minute)
+                        if (!record.alarmLabel.isNullOrBlank()) {
+                            putExtra(AlarmClock.EXTRA_MESSAGE, record.alarmLabel)
                         }
-                        context.startActivity(dismissIntent)
-                    }.isSuccess
+                        putExtra(AlarmClock.EXTRA_SKIP_UI, true)
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
+                    val silentDismiss = dismissIntent.resolveActivity(context.packageManager) != null &&
+                        runCatching { context.startActivity(dismissIntent) }.isSuccess
 
                     if (!silentDismiss) {
-                        val fallbackOpened = runCatching {
-                            val showIntent = Intent(AlarmClock.ACTION_SHOW_ALARMS).apply {
-                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                            }
-                            context.startActivity(showIntent)
-                        }.isSuccess
+                        val showIntent = Intent(AlarmClock.ACTION_SHOW_ALARMS).apply {
+                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        }
+                        val fallbackOpened = showIntent.resolveActivity(context.packageManager) != null &&
+                            runCatching { context.startActivity(showIntent) }.isSuccess
                         if (!fallbackOpened) {
                             return Result.failure(IllegalStateException("Unable to open system Clock app"))
                         }
@@ -203,6 +202,29 @@ class OryonPhoneTools(private val context: Context) : ToolSet {
     private var activeListener: AgentExecutionListener? = null
 
     private val pendingConfirmations = ConcurrentHashMap<String, PendingPhoneAction>()
+    private val batchApprovedExternalTools = ThreadLocal<MutableList<String>?>()
+
+    /**
+     * Scopes a single user-approved workflow batch so individual external tools listed in the
+     * confirmed workflow do not pop redundant confirmation sheets after batch approval.
+     */
+    fun <T> runWithBatchWorkflowApproval(approvedExternalTools: List<String>, block: () -> T): T {
+        val prev = batchApprovedExternalTools.get()
+        batchApprovedExternalTools.set(approvedExternalTools.toMutableList())
+        return try {
+            block()
+        } finally {
+            batchApprovedExternalTools.set(prev)
+        }
+    }
+
+    private fun consumeBatchExternalApproval(canonicalTool: String): Boolean {
+        val list = batchApprovedExternalTools.get() ?: return false
+        val idx = list.indexOfFirst { it.equals(canonicalTool, ignoreCase = true) }
+        if (idx < 0) return false
+        list.removeAt(idx)
+        return true
+    }
 
     fun setTurnListener(listener: AgentExecutionListener?) {
         activeListener = listener
@@ -261,6 +283,10 @@ class OryonPhoneTools(private val context: Context) : ToolSet {
         }
 
         val pkgLabel = snapshot.packageName.ifBlank { "foreground app" }
+        val sanitizedSnapshot = UntrustedObservationSanitizer.wrap(
+            sourceLabel = "screen:$pkgLabel",
+            rawText = snapshot.toCompactPromptText(),
+        )
         emitStep(
             stepId = stepId,
             title = "Verified · Screen snapshot",
@@ -268,11 +294,12 @@ class OryonPhoneTools(private val context: Context) : ToolSet {
             state = AgentStepState.VERIFIED,
             latencyMs = latencyMs,
         )
+        activeListener?.onVerifiedToolExecuted(ToolDispatchSpec("read_active_screen"))
         return mapOf(
             "status" to "ok",
             "package_name" to pkgLabel,
             "element_count" to snapshot.nodes.size,
-            "screen_snapshot" to snapshot.toCompactPromptText(),
+            "screen_snapshot" to sanitizedSnapshot,
         )
     }
 
@@ -298,40 +325,55 @@ class OryonPhoneTools(private val context: Context) : ToolSet {
             state = AgentStepState.RUNNING,
         )
 
-        val silentOk = runCatching {
-            val intent = Intent(AlarmClock.ACTION_SET_ALARM).apply {
-                putExtra(AlarmClock.EXTRA_HOUR, cleanHour)
-                putExtra(AlarmClock.EXTRA_MINUTES, cleanMinute)
-                putExtra(AlarmClock.EXTRA_MESSAGE, cleanLabel)
-                putExtra(AlarmClock.EXTRA_SKIP_UI, true)
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            }
-            context.startActivity(intent)
-        }.isSuccess
+        val silentIntent = Intent(AlarmClock.ACTION_SET_ALARM).apply {
+            putExtra(AlarmClock.EXTRA_HOUR, cleanHour)
+            putExtra(AlarmClock.EXTRA_MINUTES, cleanMinute)
+            putExtra(AlarmClock.EXTRA_MESSAGE, cleanLabel)
+            putExtra(AlarmClock.EXTRA_SKIP_UI, true)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        val (silentOk, silentErr) = launchExternalActivityVerified(
+            intent = silentIntent,
+            expectForegroundTransition = false,
+            settleMs = 0L,
+        )
 
-        val finalOk = silentOk || runCatching {
-            val intent = Intent(AlarmClock.ACTION_SET_ALARM).apply {
+        val uiFallbackOk: Boolean
+        val finalErr: String?
+        if (silentOk) {
+            uiFallbackOk = false
+            finalErr = null
+        } else {
+            val uiIntent = Intent(AlarmClock.ACTION_SET_ALARM).apply {
                 putExtra(AlarmClock.EXTRA_HOUR, cleanHour)
                 putExtra(AlarmClock.EXTRA_MINUTES, cleanMinute)
                 putExtra(AlarmClock.EXTRA_MESSAGE, cleanLabel)
                 putExtra(AlarmClock.EXTRA_SKIP_UI, false)
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
-            context.startActivity(intent)
-        }.isSuccess
+            val (uiOk, uiErr) = launchExternalActivityVerified(
+                intent = uiIntent,
+                expectForegroundTransition = true,
+                settleMs = 250L,
+            )
+            uiFallbackOk = uiOk
+            finalErr = uiErr ?: silentErr
+        }
 
+        val finalOk = silentOk || uiFallbackOk
         val latencyMs = elapsedMsSince(startNs)
         if (!finalOk) {
+            val msg = finalErr ?: "Could not open Android Clock to set an alarm."
             emitStep(
                 stepId = stepId,
                 title = "Paused / Not attempted",
-                detail = "No Clock handler available · ${latencyMs} ms",
+                detail = "$msg · ${latencyMs} ms",
                 state = AgentStepState.PAUSED,
                 latencyMs = latencyMs,
             )
             return mapOf(
                 "status" to "error",
-                "message" to "Could not open Android Clock to set an alarm.",
+                "message" to msg,
             )
         }
 
@@ -349,10 +391,20 @@ class OryonPhoneTools(private val context: Context) : ToolSet {
         activeListener?.onVerifiedChangeRecorded(change)
         emitStep(
             stepId = stepId,
-            title = "Verified · Alarm set",
+            title = if (silentOk) "Verified · Alarm set" else "Opened Clock confirmation",
             detail = "$timeLabel ($cleanLabel) · ${latencyMs} ms",
             state = AgentStepState.VERIFIED,
             latencyMs = latencyMs,
+        )
+        activeListener?.onVerifiedToolExecuted(
+            ToolDispatchSpec(
+                "set_alarm",
+                mapOf(
+                    "hour" to cleanHour.toString(),
+                    "minute" to cleanMinute.toString(),
+                    "label" to cleanLabel,
+                ),
+            )
         )
         return mapOf(
             "status" to "ok",
@@ -449,6 +501,9 @@ class OryonPhoneTools(private val context: Context) : ToolSet {
             state = AgentStepState.VERIFIED,
             latencyMs = latencyMs,
         )
+        activeListener?.onVerifiedToolExecuted(
+            ToolDispatchSpec("set_do_not_disturb", mapOf("enabled" to enabled.toString()))
+        )
         return mapOf(
             "status" to "ok",
             "dnd_enabled" to enabled,
@@ -474,40 +529,15 @@ class OryonPhoneTools(private val context: Context) : ToolSet {
         }
 
         val stepId = UUID.randomUUID().toString()
-        val actionId = UUID.randomUUID().toString()
         val startNs = System.nanoTime()
-        emitStep(
-            stepId = stepId,
-            title = "Waiting for your approval",
-            detail = "Confirm SMS draft to $cleanRecipient",
-            state = AgentStepState.WAITING_APPROVAL,
-        )
-
-        val pending = PendingPhoneAction(
-            id = actionId,
+        val approved = consumeBatchExternalApproval("prepare_sms_draft") || requestUserConfirmation(
             stepId = stepId,
             action = "Send SMS",
             recipient = cleanRecipient,
             message = cleanMessage,
             risk = "External",
-            deferred = CompletableDeferred(),
+            waitingDetail = "Confirm SMS draft to $cleanRecipient",
         )
-        pendingConfirmations[actionId] = pending
-        activeListener?.onRequestPhoneConfirmation(pending)
-
-        val approved = try {
-            runBlocking {
-                withTimeoutOrNull(CONFIRM_TIMEOUT_MS) {
-                    pending.deferred.await()
-                } ?: false
-            }
-        } catch (_: Throwable) {
-            false
-        } finally {
-            pending.deferred.complete(false)
-            pendingConfirmations.remove(actionId)
-            activeListener?.onDismissPhoneConfirmation(actionId)
-        }
 
         val latencyMs = elapsedMsSince(startNs)
         if (!approved) {
@@ -535,20 +565,23 @@ class OryonPhoneTools(private val context: Context) : ToolSet {
             )
         }
 
-        val handoffOk = runCatching {
-            val smsIntent = Intent(Intent.ACTION_SENDTO, Uri.parse("smsto:${Uri.encode(cleanRecipient)}")).apply {
-                putExtra("sms_body", cleanMessage)
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            }
-            context.startActivity(smsIntent)
-        }.isSuccess
+        val smsIntent = Intent(Intent.ACTION_SENDTO, Uri.parse("smsto:${Uri.encode(cleanRecipient)}")).apply {
+            putExtra("sms_body", cleanMessage)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        val (handoffOk, handoffErr) = launchExternalActivityVerified(
+            intent = smsIntent,
+            expectForegroundTransition = true,
+            settleMs = 250L,
+        )
 
         val finalLatencyMs = elapsedMsSince(startNs)
         if (!handoffOk) {
+            val detailMsg = handoffErr ?: "Approved, but target Messages app was closed or unavailable."
             emitStep(
                 stepId = stepId,
                 title = "Paused / Not attempted",
-                detail = "Messages target unavailable · ${finalLatencyMs} ms",
+                detail = "$detailMsg · ${finalLatencyMs} ms",
                 state = AgentStepState.PAUSED,
                 latencyMs = finalLatencyMs,
             )
@@ -564,7 +597,7 @@ class OryonPhoneTools(private val context: Context) : ToolSet {
             )
             return mapOf(
                 "status" to "paused_not_attempted",
-                "message" to "Approved, but target Messages app was closed or unavailable.",
+                "message" to detailMsg,
             )
         }
 
@@ -584,6 +617,12 @@ class OryonPhoneTools(private val context: Context) : ToolSet {
             detail = "Handed off to Messages · ${finalLatencyMs} ms",
             state = AgentStepState.VERIFIED,
             latencyMs = finalLatencyMs,
+        )
+        activeListener?.onVerifiedToolExecuted(
+            ToolDispatchSpec(
+                "prepare_sms_draft",
+                mapOf("recipient" to cleanRecipient, "message" to cleanMessage),
+            )
         )
         return mapOf(
             "status" to "ok",
@@ -665,6 +704,7 @@ class OryonPhoneTools(private val context: Context) : ToolSet {
             state = AgentStepState.VERIFIED,
             latencyMs = latencyMs,
         )
+        activeListener?.onVerifiedToolExecuted(ToolDispatchSpec("get_device_status"))
 
         return mapOf(
             "local_date" to localDate,
@@ -708,6 +748,9 @@ class OryonPhoneTools(private val context: Context) : ToolSet {
                 detail = "= $formatted · ${latencyMs} ms",
                 state = AgentStepState.VERIFIED,
                 latencyMs = latencyMs,
+            )
+            activeListener?.onVerifiedToolExecuted(
+                ToolDispatchSpec("calculate_math", mapOf("expression" to expression.trim()))
             )
             mapOf(
                 "status" to "ok",
@@ -825,6 +868,9 @@ class OryonPhoneTools(private val context: Context) : ToolSet {
             state = AgentStepState.VERIFIED,
             latencyMs = latencyMs,
         )
+        activeListener?.onVerifiedToolExecuted(
+            ToolDispatchSpec("toggle_flashlight", mapOf("enabled" to enabled.toString()))
+        )
         return mapOf(
             "status" to "ok",
             "flashlight_enabled" to enabled,
@@ -907,7 +953,9 @@ class OryonPhoneTools(private val context: Context) : ToolSet {
                 state = AgentStepState.PAUSED,
                 latencyMs = latencyMs,
             )
-            val availableSample = candidates.map { it.label }.distinct().sorted().take(15)
+            val availableSample = candidates.map {
+                UntrustedObservationSanitizer.sanitizeText(it.label, 80)
+            }.distinct().sorted().take(15)
             return mapOf(
                 "status" to "not_found",
                 "requested" to cleanQuery,
@@ -916,70 +964,213 @@ class OryonPhoneTools(private val context: Context) : ToolSet {
             )
         }
 
-        val launchOk = runCatching {
-            val intent = pm.getLaunchIntentForPackage(best.packageName)
-                ?: Intent(Intent.ACTION_MAIN).apply {
-                    addCategory(Intent.CATEGORY_LAUNCHER)
-                    component = ComponentName(best.packageName, best.activityName)
-                }
-            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            context.startActivity(intent)
-        }.isSuccess
-
-        if (launchOk) {
-            runCatching { Thread.sleep(450L) }
+        val safeLabel = UntrustedObservationSanitizer.sanitizeText(best.label, 120)
+        val approved = consumeBatchExternalApproval("open_app") || requestUserConfirmation(
+            stepId = stepId,
+            action = "Open App",
+            recipient = safeLabel,
+            message = "Launch installed package ${best.packageName}",
+            risk = "External",
+            waitingDetail = "Confirm opening $safeLabel",
+        )
+        if (!approved) {
+            val latencyMs = elapsedMsSince(startNs)
+            emitStep(
+                stepId = stepId,
+                title = "Paused / Not attempted",
+                detail = "Cancelled launching $safeLabel · ${latencyMs} ms",
+                state = AgentStepState.PAUSED,
+                latencyMs = latencyMs,
+            )
+            return mapOf(
+                "status" to "paused_not_attempted",
+                "app_label" to safeLabel,
+                "message" to "Action paused and not attempted because user did not approve opening $safeLabel.",
+            )
         }
+
+        val launchIntent = pm.getLaunchIntentForPackage(best.packageName)
+            ?: Intent(Intent.ACTION_MAIN).apply {
+                addCategory(Intent.CATEGORY_LAUNCHER)
+                component = ComponentName(best.packageName, best.activityName)
+            }
+        launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+
+        val (launchOk, launchErr) = launchExternalActivityVerified(
+            intent = launchIntent,
+            expectedPackage = best.packageName,
+            expectForegroundTransition = true,
+            settleMs = 450L,
+        )
         val latencyMs = elapsedMsSince(startNs)
         if (!launchOk) {
-            emitStep(stepId, "Paused / Not attempted", "Failed launching ${best.label} · ${latencyMs} ms", AgentStepState.PAUSED, latencyMs)
-            return mapOf("status" to "error", "message" to "Android blocked launching ${best.label}.")
+            val errMsg = launchErr ?: "Android blocked launching $safeLabel."
+            emitStep(stepId, "Paused / Not attempted", "$errMsg · ${latencyMs} ms", AgentStepState.PAUSED, latencyMs)
+            return mapOf("status" to "error", "message" to errMsg)
         }
 
         emitStep(
             stepId = stepId,
-            title = "Verified · Opened ${best.label}",
+            title = "Verified · Opened $safeLabel",
             detail = "${best.packageName} · ${latencyMs} ms",
             state = AgentStepState.VERIFIED,
             latencyMs = latencyMs,
         )
+        activeListener?.onVerifiedToolExecuted(
+            ToolDispatchSpec("open_app", mapOf("app_name" to cleanQuery))
+        )
         return mapOf(
             "status" to "ok",
-            "app_label" to best.label,
+            "app_label" to safeLabel,
             "package_name" to best.packageName,
         )
     }
 
     @Tool(
-        description = "Click a visible interactive element by its numeric index [N] from the latest read_active_screen snapshot, wait for UI settle, and return the updated screen snapshot."
+        description = "Click a visible interactive element by its numeric index [N] from the latest read_active_screen snapshot after user approval, wait for UI settle, and return the updated screen snapshot."
     )
     fun click_element(
         @ToolParam(description = "Zero-based index [N] of the element from read_active_screen.") index: Int,
-    ): Map<String, Any?> = performScreenMutationAndObserve(
-        runningTitle = "Tapping screen element",
-        runningDetail = "Invoking click on [$index]...",
-        verifiedTitle = "Verified · Tapped [$index]",
-        failedDetail = "Could not click element [$index]",
-        settleDelayMs = 450L,
-        extraFields = mapOf("clicked_index" to index),
-    ) {
-        OryonAccessibilityService.performClickByIndex(index)
+    ): Map<String, Any?> {
+        if (!OryonAccessibilityService.isServiceEnabled(context)) {
+            val stepId = UUID.randomUUID().toString()
+            emitStep(
+                stepId = stepId,
+                title = "Waiting for your approval",
+                detail = "Enable Oryon Screen Assistant in Accessibility settings",
+                state = AgentStepState.WAITING_APPROVAL,
+            )
+            activeListener?.onAccessibilityOnboardingNeeded()
+            return mapOf(
+                "status" to "accessibility_disabled",
+                "message" to "Oryon Screen Assistant accessibility service is disabled. Prompted the onboarding sheet so the user can turn it on.",
+            )
+        }
+        val (target, precheckErr) = OryonAccessibilityService.verifyPinnedTarget(index, requireEditable = false)
+        if (target == null) {
+            val msg = precheckErr ?: "Element [$index] is unavailable or failed verification."
+            emitStep(
+                stepId = UUID.randomUUID().toString(),
+                title = "Paused / Not attempted",
+                detail = msg,
+                state = AgentStepState.PAUSED,
+            )
+            return mapOf("status" to "failed", "clicked_index" to index, "message" to msg)
+        }
+        val targetDesc = if (target.label.isNotBlank()) {
+            "[${target.index}] ${target.role} \"${target.label.take(80)}\""
+        } else {
+            "[${target.index}] ${target.role}"
+        }
+        val confirmStepId = UUID.randomUUID().toString()
+        val approved = consumeBatchExternalApproval("click_element") || requestUserConfirmation(
+            stepId = confirmStepId,
+            action = "Tap UI Element",
+            recipient = target.packageName.ifBlank { "Foreground app" },
+            message = "Tap $targetDesc",
+            risk = "External",
+            waitingDetail = "Confirm tapping $targetDesc",
+        )
+        if (!approved) {
+            emitStep(
+                stepId = confirmStepId,
+                title = "Paused / Not attempted",
+                detail = "Cancelled tap on $targetDesc",
+                state = AgentStepState.PAUSED,
+            )
+            return mapOf(
+                "status" to "paused_not_attempted",
+                "clicked_index" to index,
+                "message" to "Action paused and not attempted because user did not approve tapping $targetDesc.",
+            )
+        }
+        return performScreenMutationAndObserve(
+            runningTitle = "Tapping screen element",
+            runningDetail = "Invoking click on [$index]...",
+            verifiedTitle = "Verified · Tapped [$index]",
+            failedDetail = "Could not click element [$index]",
+            settleDelayMs = 450L,
+            extraFields = mapOf("clicked_index" to index),
+            verifiedSpec = ToolDispatchSpec("click_element", mapOf("index" to index.toString())),
+        ) {
+            OryonAccessibilityService.performClickByIndex(index)
+        }
     }
 
     @Tool(
-        description = "Type text into an input field by its numeric index [N] from read_active_screen, wait briefly, and return the updated screen snapshot."
+        description = "Type text into an input field by its numeric index [N] from read_active_screen after user approval, wait briefly, and return the updated screen snapshot."
     )
     fun type_text(
         @ToolParam(description = "Zero-based index [N] of the editable input element.") index: Int,
         @ToolParam(description = "Text string to type into the field.") text: String,
-    ): Map<String, Any?> = performScreenMutationAndObserve(
-        runningTitle = "Typing into [$index]",
-        runningDetail = "\"${text.take(40)}\"",
-        verifiedTitle = "Verified · Typed into [$index]",
-        failedDetail = "Element [$index] is not editable or protected",
-        settleDelayMs = 300L,
-        extraFields = mapOf("target_index" to index, "typed_text" to text),
-    ) {
-        OryonAccessibilityService.performTypeTextByIndex(index, text)
+    ): Map<String, Any?> {
+        if (!OryonAccessibilityService.isServiceEnabled(context)) {
+            val stepId = UUID.randomUUID().toString()
+            emitStep(
+                stepId = stepId,
+                title = "Waiting for your approval",
+                detail = "Enable Oryon Screen Assistant in Accessibility settings",
+                state = AgentStepState.WAITING_APPROVAL,
+            )
+            activeListener?.onAccessibilityOnboardingNeeded()
+            return mapOf(
+                "status" to "accessibility_disabled",
+                "message" to "Oryon Screen Assistant accessibility service is disabled. Prompted the onboarding sheet so the user can turn it on.",
+            )
+        }
+        val (target, precheckErr) = OryonAccessibilityService.verifyPinnedTarget(index, requireEditable = true)
+        if (target == null) {
+            val msg = precheckErr ?: "Element [$index] is not an editable non-sensitive field."
+            emitStep(
+                stepId = UUID.randomUUID().toString(),
+                title = "Paused / Not attempted",
+                detail = msg,
+                state = AgentStepState.PAUSED,
+            )
+            return mapOf("status" to "failed", "index" to index, "target_index" to index, "message" to msg)
+        }
+        val targetDesc = if (target.label.isNotBlank()) {
+            "[${target.index}] ${target.role} \"${target.label.take(60)}\""
+        } else {
+            "[${target.index}] ${target.role}"
+        }
+        val confirmStepId = UUID.randomUUID().toString()
+        val approved = consumeBatchExternalApproval("type_text") || requestUserConfirmation(
+            stepId = confirmStepId,
+            action = "Type Text",
+            recipient = target.packageName.ifBlank { "Foreground app" },
+            message = "Into $targetDesc: \"${text.take(200)}\"",
+            risk = "External",
+            waitingDetail = "Confirm typing into $targetDesc",
+        )
+        if (!approved) {
+            emitStep(
+                stepId = confirmStepId,
+                title = "Paused / Not attempted",
+                detail = "Cancelled text input into $targetDesc",
+                state = AgentStepState.PAUSED,
+            )
+            return mapOf(
+                "status" to "paused_not_attempted",
+                "index" to index,
+                "target_index" to index,
+                "message" to "Action paused and not attempted because user did not approve typing into $targetDesc.",
+            )
+        }
+        return performScreenMutationAndObserve(
+            runningTitle = "Typing into [$index]",
+            runningDetail = "\"${text.take(40)}\"",
+            verifiedTitle = "Verified · Typed into [$index]",
+            failedDetail = "Element [$index] is not editable or protected",
+            settleDelayMs = 300L,
+            extraFields = mapOf("index" to index, "target_index" to index, "typed_text" to text),
+            verifiedSpec = ToolDispatchSpec(
+                "type_text",
+                mapOf("index" to index.toString(), "text" to text),
+            ),
+        ) {
+            OryonAccessibilityService.performTypeTextByIndex(index, text)
+        }
     }
 
     @Tool(
@@ -1000,6 +1191,7 @@ class OryonPhoneTools(private val context: Context) : ToolSet {
             failedDetail = "Screen did not scroll $cleanDir",
             settleDelayMs = 350L,
             extraFields = mapOf("direction" to cleanDir),
+            verifiedSpec = ToolDispatchSpec("scroll_screen", mapOf("direction" to cleanDir)),
         ) {
             OryonAccessibilityService.performScroll(cleanDir)
         }
@@ -1014,6 +1206,7 @@ class OryonPhoneTools(private val context: Context) : ToolSet {
         verifiedTitle = "Verified · Pressed Back",
         failedDetail = "Global Back action failed",
         settleDelayMs = 350L,
+        verifiedSpec = ToolDispatchSpec("press_back"),
     ) {
         OryonAccessibilityService.performGlobalBack()
     }
@@ -1027,6 +1220,7 @@ class OryonPhoneTools(private val context: Context) : ToolSet {
         verifiedTitle = "Verified · Returned Home",
         failedDetail = "Global Home action failed",
         settleDelayMs = 450L,
+        verifiedSpec = ToolDispatchSpec("press_home"),
     ) {
         OryonAccessibilityService.performGlobalHome()
     }
@@ -1038,7 +1232,8 @@ class OryonPhoneTools(private val context: Context) : ToolSet {
         failedDetail: String,
         settleDelayMs: Long,
         extraFields: Map<String, Any?> = emptyMap(),
-        action: () -> Boolean,
+        verifiedSpec: ToolDispatchSpec? = null,
+        action: () -> Pair<Boolean, String>,
     ): Map<String, Any?> {
         val stepId = UUID.randomUUID().toString()
         val startNs = System.nanoTime()
@@ -1060,18 +1255,21 @@ class OryonPhoneTools(private val context: Context) : ToolSet {
             )
         }
 
-        val ok = runCatching(action).getOrDefault(false)
+        val (ok, actionMessage) = runCatching(action).getOrElse { err ->
+            false to (err.message ?: failedDetail)
+        }
         if (ok && settleDelayMs > 0L) {
             runCatching { Thread.sleep(settleDelayMs) }
         }
         val updated = OryonAccessibilityService.readActiveScreenSnapshot(context)
         val latencyMs = elapsedMsSince(startNs)
+        val resolvedMessage = actionMessage.ifBlank { if (ok) "ok" else failedDetail }
 
         if (!ok) {
             emitStep(
                 stepId = stepId,
                 title = "Paused / Not attempted",
-                detail = "$failedDetail · ${latencyMs} ms",
+                detail = "$resolvedMessage · ${latencyMs} ms",
                 state = AgentStepState.PAUSED,
                 latencyMs = latencyMs,
             )
@@ -1083,15 +1281,152 @@ class OryonPhoneTools(private val context: Context) : ToolSet {
                 state = AgentStepState.VERIFIED,
                 latencyMs = latencyMs,
             )
+            verifiedSpec?.let { activeListener?.onVerifiedToolExecuted(it) }
         }
 
+        val snapshotPkg = updated.packageName.ifBlank { "foreground_app" }
         return buildMap {
             putAll(extraFields)
             put("status", if (ok) "ok" else "failed")
+            put("message", resolvedMessage)
             put("package_name", updated.packageName)
             put("element_count", updated.nodes.size)
-            put("updated_snapshot", updated.toCompactPromptText())
+            put("updated_snapshot", UntrustedObservationSanitizer.wrap("screen:$snapshotPkg", updated.toCompactPromptText()))
         }
+    }
+
+    fun hasBuiltInConfirmationGate(toolName: String): Boolean {
+        val canonical = PromptReActAgent.normalizeToolName(toolName)?.first
+            ?: toolName.trim().lowercase(Locale.US)
+        return canonical in setOf("prepare_sms_draft", "open_app", "click_element", "type_text")
+    }
+
+    fun requestExternalActionConfirmation(
+        action: String,
+        target: String,
+        detail: String,
+        risk: String = "External",
+    ): Boolean {
+        val stepId = UUID.randomUUID().toString()
+        val startNs = System.nanoTime()
+        val approved = requestUserConfirmation(
+            stepId = stepId,
+            action = action,
+            recipient = target,
+            message = detail,
+            risk = risk,
+            waitingDetail = "Confirm $action ($target)",
+        )
+        val latencyMs = elapsedMsSince(startNs)
+        emitStep(
+            stepId = stepId,
+            title = if (approved) "Approved · $action" else "Paused / Not attempted",
+            detail = if (approved) "$target · ${latencyMs} ms" else "Declined $action · ${latencyMs} ms",
+            state = if (approved) AgentStepState.VERIFIED else AgentStepState.PAUSED,
+            latencyMs = latencyMs,
+        )
+        return approved
+    }
+
+    private fun requestUserConfirmation(
+        stepId: String,
+        action: String,
+        recipient: String,
+        message: String,
+        risk: String,
+        waitingDetail: String,
+    ): Boolean {
+        val actionId = UUID.randomUUID().toString()
+        emitStep(
+            stepId = stepId,
+            title = "Waiting for your approval",
+            detail = waitingDetail,
+            state = AgentStepState.WAITING_APPROVAL,
+        )
+        val pending = PendingPhoneAction(
+            id = actionId,
+            stepId = stepId,
+            action = action,
+            recipient = recipient,
+            message = message,
+            risk = risk,
+            deferred = CompletableDeferred(),
+        )
+        pendingConfirmations[actionId] = pending
+        activeListener?.onRequestPhoneConfirmation(pending)
+
+        return try {
+            runBlocking {
+                withTimeoutOrNull(CONFIRM_TIMEOUT_MS) {
+                    pending.deferred.await()
+                } ?: false
+            }
+        } catch (_: Throwable) {
+            false
+        } finally {
+            pending.deferred.complete(false)
+            pendingConfirmations.remove(actionId)
+            activeListener?.onDismissPhoneConfirmation(actionId)
+        }
+    }
+
+    private fun isAppInForeground(): Boolean {
+        val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager ?: return false
+        val myPid = Process.myPid()
+        return runCatching {
+            am.runningAppProcesses?.any { proc ->
+                proc.pid == myPid &&
+                    proc.importance <= ActivityManager.RunningAppProcessInfo.IMPORTANCE_FOREGROUND
+            } == true
+        }.getOrDefault(false)
+    }
+
+    private fun launchExternalActivityVerified(
+        intent: Intent,
+        expectedPackage: String? = null,
+        expectForegroundTransition: Boolean = true,
+        settleMs: Long = 300L,
+    ): Pair<Boolean, String?> {
+        val pm = context.packageManager
+        val resolved = intent.resolveActivity(pm)
+            ?: return false to "No Android activity available to handle request."
+        val targetPkg = expectedPackage ?: resolved.packageName
+        val wasForeground = isAppInForeground()
+
+        runCatching {
+            context.startActivity(intent)
+        }.onFailure { err ->
+            return false to (err.message ?: "Android blocked launching $targetPkg.")
+        }
+
+        if (targetPkg == context.packageName && wasForeground) {
+            return true to null
+        }
+
+        if (expectForegroundTransition && settleMs > 0L) {
+            runCatching { Thread.sleep(settleMs) }
+        }
+
+        val accessibilityPkg = OryonAccessibilityService.currentFocusedPackageName()
+        if (accessibilityPkg != null && accessibilityPkg == targetPkg) {
+            return true to null
+        }
+
+        if (!wasForeground) {
+            return false to "Android Background Activity Launch restriction blocked opening $targetPkg while backgrounded."
+        }
+
+        if (expectForegroundTransition && isAppInForeground()) {
+            runCatching { Thread.sleep(150L) }
+            val retryAcc = OryonAccessibilityService.currentFocusedPackageName()
+            if (retryAcc != null && retryAcc != context.packageName) {
+                return true to null
+            }
+            if (isAppInForeground()) {
+                return false to "Target activity ($targetPkg) did not enter foreground (blocked or dismissed)."
+            }
+        }
+        return true to null
     }
 
     private val promptToolHandler = object : OryonToolHandler {
@@ -1118,7 +1453,7 @@ class OryonPhoneTools(private val context: Context) : ToolSet {
     fun executePromptToolCall(toolName: String, args: JSONObject): String {
         val canonicalName = PromptReActAgent.normalizeToolName(toolName)?.first
             ?: toolName.trim().lowercase(Locale.US)
-        if (canonicalName == "prepare_sms_draft") {
+        if (canonicalName in setOf("prepare_sms_draft", "open_app", "click_element", "type_text")) {
             val resultMap = PromptReActAgent.dispatchParsedToolCall(
                 handler = promptToolHandler,
                 toolName = canonicalName,
@@ -1207,13 +1542,22 @@ internal object SafeMathEvaluator {
     }
 
     fun formatNumber(value: Double): String {
-        val roundedLong = value.toLong()
-        if (abs(value - roundedLong.toDouble()) < 1e-10 && abs(value) < 9e15) {
+        val clean = if (value == 0.0 || abs(value) < 1e-12) 0.0 else value
+        if (clean == 0.0) return "0"
+        if (abs(clean) < 1e-6) {
+            return String.format(Locale.US, "%.6e", clean)
+                .replace(Regex("0+e"), "e")
+                .replace(Regex("\\.e"), "e")
+                .replace(Regex("e\\+?(-?)0+(\\d)"), "e$1$2")
+        }
+        val roundedLong = clean.toLong()
+        if (abs(clean - roundedLong.toDouble()) < 1e-10 && abs(clean) < 9e15) {
             return roundedLong.toString()
         }
-        return String.format(Locale.US, "%.8f", value)
+        val formatted = String.format(Locale.US, "%.8f", clean)
             .trimEnd('0')
             .trimEnd('.')
+        return if (formatted.isEmpty() || formatted == "-0" || formatted == "-") "0" else formatted
     }
 
     private class Parser(private val s: String) {
@@ -1248,17 +1592,17 @@ internal object SafeMathEvaluator {
 
         private fun parseTerm(depth: Int): Double {
             require(depth <= MAX_DEPTH) { "Expression nesting too deep" }
-            var left = parsePower(depth + 1)
+            var left = parseUnary(depth + 1)
             while (true) {
                 when {
-                    matchChar('*') -> left *= parsePower(depth + 1)
+                    matchChar('*') -> left *= parseUnary(depth + 1)
                     matchChar('/') -> {
-                        val denom = parsePower(depth + 1)
+                        val denom = parseUnary(depth + 1)
                         require(denom != 0.0) { "Division by zero" }
                         left /= denom
                     }
                     matchChar('%') -> {
-                        val mod = parsePower(depth + 1)
+                        val mod = parseUnary(depth + 1)
                         require(mod != 0.0) { "Modulo by zero" }
                         left %= mod
                     }
@@ -1267,19 +1611,22 @@ internal object SafeMathEvaluator {
             }
         }
 
-        private fun parsePower(depth: Int): Double {
-            val base = parseUnary(depth + 1)
-            return if (matchChar('^')) {
-                base.pow(parsePower(depth + 1))
-            } else {
-                base
+        private fun parseUnary(depth: Int): Double {
+            require(depth <= MAX_DEPTH) { "Expression nesting too deep" }
+            return when {
+                matchChar('+') -> parseUnary(depth + 1)
+                matchChar('-') -> -parseUnary(depth + 1)
+                else -> parsePower(depth + 1)
             }
         }
 
-        private fun parseUnary(depth: Int): Double = when {
-            matchChar('+') -> parseUnary(depth + 1)
-            matchChar('-') -> -parseUnary(depth + 1)
-            else -> parsePostfix(depth + 1)
+        private fun parsePower(depth: Int): Double {
+            val base = parsePostfix(depth + 1)
+            return if (matchChar('^')) {
+                base.pow(parseUnary(depth + 1))
+            } else {
+                base
+            }
         }
 
         private fun parsePostfix(depth: Int): Double {
@@ -1314,6 +1661,17 @@ internal object SafeMathEvaluator {
             if (s[pos].isDigit() || s[pos] == '.') {
                 val start = pos
                 while (pos < s.length && (s[pos].isDigit() || s[pos] == '.')) pos++
+                if (pos < s.length && (s[pos] == 'e' || s[pos] == 'E')) {
+                    val expStart = pos
+                    var scan = pos + 1
+                    if (scan < s.length && (s[scan] == '+' || s[scan] == '-')) scan++
+                    if (scan < s.length && s[scan].isDigit()) {
+                        pos = scan
+                        while (pos < s.length && s[pos].isDigit()) pos++
+                    } else {
+                        pos = expStart
+                    }
+                }
                 return s.substring(start, pos).toDoubleOrNull()
                     ?: error("Invalid number '${s.substring(start, pos)}'")
             }

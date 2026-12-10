@@ -497,11 +497,20 @@ fn quantize_vec_q8(x: &[f32]) -> (Vec<f32>, Vec<i8>) {
     let mut quants = Vec::with_capacity(x.len());
     for block in x.chunks(BLOCK_SIZE) {
         let mut max_abs = 0.0f32;
-        for &v in block { max_abs = max_abs.max(v.abs()); }
-        let scale = if max_abs > 0.0 { max_abs / 127.0 } else { 1.0 };
+        for &v in block {
+            if v.is_finite() {
+                max_abs = max_abs.max(v.abs());
+            }
+        }
+        let scale = if max_abs.is_finite() && max_abs > 0.0 {
+            max_abs / 127.0
+        } else {
+            1.0
+        };
         scales.push(scale);
         for &v in block {
-            quants.push((v / scale).round().clamp(-127.0, 127.0) as i8);
+            let safe_v = if v.is_finite() { v } else { 0.0 };
+            quants.push((safe_v / scale).round().clamp(-127.0, 127.0) as i8);
         }
     }
     (scales, quants)
@@ -541,69 +550,132 @@ const QK_K: usize = 256;
 const BLOCK_Q4_K: usize = 144;
 const BLOCK_Q6_K: usize = 210;
 
-fn f16_le(bytes: &[u8]) -> f32 {
-    let h = u16::from_le_bytes([bytes[0], bytes[1]]);
-    let sign = ((h >> 15) as u32) << 31;
-    let exp = ((h >> 10) & 31) as u32;
-    let frac = (h & 1023) as u32;
-    f32::from_bits(if exp == 0 {
-        sign
+#[inline]
+pub fn f16_le(bytes: &[u8]) -> f32 {
+    if bytes.len() < 2 {
+        return 0.0;
+    }
+    let bits = u16::from_le_bytes([bytes[0], bytes[1]]);
+    let sign = ((bits >> 15) & 1) as u32;
+    let exp = ((bits >> 10) & 0x1F) as i32;
+    let mant = (bits & 0x03FF) as u32;
+    let val = if exp == 0 {
+        if mant == 0 {
+            0.0f32
+        } else {
+            // Subnormal IEEE 754 binary16: 2^-14 * (mant / 1024)
+            (mant as f32) * (2.0f32).powi(-24)
+        }
     } else if exp == 31 {
-        sign | (255 << 23) | (frac << 13)
+        if mant == 0 { f32::INFINITY } else { f32::NAN }
     } else {
-        sign | ((exp + 112) << 23) | (frac << 13)
-    })
+        (1.0f32 + (mant as f32) / 1024.0f32) * (2.0f32).powi(exp - 15)
+    };
+    if sign == 1 { -val } else { val }
+}
+
+#[inline]
+fn get_scale_min_k4(j: usize, q: &[u8]) -> (u8, u8) {
+    if j < 4 {
+        (q[j] & 63, q[j + 4] & 63)
+    } else {
+        (
+            (q[j + 4] & 0x0F) | ((q[j - 4] >> 6) << 4),
+            (q[j + 4] >> 4) | ((q[j] >> 6) << 4),
+        )
+    }
 }
 
 fn dequant_q4_k_row(cols: usize, row: usize, blocks: &[u8], out: &mut [f32]) {
+    if cols == 0 || cols % QK_K != 0 || out.len() != cols {
+        out.fill(0.0);
+        return;
+    }
     let super_blocks = cols / QK_K;
-    let row_offset = row * super_blocks * BLOCK_Q4_K;
+    let Some(row_bytes) = super_blocks.checked_mul(BLOCK_Q4_K) else {
+        out.fill(0.0);
+        return;
+    };
+    let Some(row_slice) = row
+        .checked_mul(row_bytes)
+        .and_then(|start| start.checked_add(row_bytes).and_then(|end| blocks.get(start..end)))
+    else {
+        out.fill(0.0);
+        return;
+    };
+
     for sb in 0..super_blocks {
-        let block = &blocks[row_offset + sb * BLOCK_Q4_K..row_offset + (sb + 1) * BLOCK_Q4_K];
-        let d = f16_le(&block[0..2]);
-        let dmin = f16_le(&block[2..4]);
-        let scales = &block[4..16];
-        let qs = &block[16..144];
-        for j in 0..8 {
-            let q = j * 32;
-            let sc = if j < 4 {
-                scales[j] & 63
-            } else {
-                (scales[j + 4] & 15) | ((scales[j - 4] & 0xc0) >> 2)
-            };
-            let m = if j < 4 {
-                scales[j + 4] & 63
-            } else {
-                (scales[j + 4] >> 4) | ((scales[j - 4] & 0x30) >> 0)
-            };
-            let dl = d * sc as f32;
-            let ml = dmin * m as f32;
-            for i in 0..32 {
-                let byte = qs[q / 2 + i / 2];
-                let qn = if i & 1 == 0 { byte & 15 } else { byte >> 4 };
-                out[sb * QK_K + q + i] = dl * qn as f32 - ml;
+        let blk = &row_slice[sb * BLOCK_Q4_K..(sb + 1) * BLOCK_Q4_K];
+        let d = f16_le(&blk[0..2]);
+        let dmin = f16_le(&blk[2..4]);
+        let scales = &blk[4..16];
+        let qs = &blk[16..144];
+        let y = &mut out[sb * QK_K..(sb + 1) * QK_K];
+
+        let mut is = 0usize;
+        for chunk in 0..4 {
+            let (sc1, m1) = get_scale_min_k4(is, scales);
+            let (sc2, m2) = get_scale_min_k4(is + 1, scales);
+            let d1 = d * (sc1 as f32);
+            let dm1 = dmin * (m1 as f32);
+            let d2 = d * (sc2 as f32);
+            let dm2 = dmin * (m2 as f32);
+
+            let q = &qs[chunk * 32..(chunk + 1) * 32];
+            let base = chunk * 64;
+            for l in 0..32 {
+                y[base + l] = d1 * ((q[l] & 0x0F) as f32) - dm1;
+                y[base + 32 + l] = d2 * ((q[l] >> 4) as f32) - dm2;
             }
+            is += 2;
         }
     }
 }
 
 fn dequant_q6_k_row(cols: usize, row: usize, blocks: &[u8], out: &mut [f32]) {
+    if cols == 0 || cols % QK_K != 0 || out.len() != cols {
+        out.fill(0.0);
+        return;
+    }
     let super_blocks = cols / QK_K;
-    let row_offset = row * super_blocks * BLOCK_Q6_K;
+    let Some(row_bytes) = super_blocks.checked_mul(BLOCK_Q6_K) else {
+        out.fill(0.0);
+        return;
+    };
+    let Some(row_slice) = row
+        .checked_mul(row_bytes)
+        .and_then(|start| start.checked_add(row_bytes).and_then(|end| blocks.get(start..end)))
+    else {
+        out.fill(0.0);
+        return;
+    };
+
     for sb in 0..super_blocks {
-        let block = &blocks[row_offset + sb * BLOCK_Q6_K..row_offset + (sb + 1) * BLOCK_Q6_K];
-        let ql = &block[0..128];
-        let qh = &block[128..192];
-        let sc = &block[192..208];
-        let d = f16_le(&block[208..210]);
-        for i in 0..128 {
-            let scale = sc[i / 16] as i8;
-            let high_low = (qh[i / 2] & 3) as i32;
-            let high_high = ((qh[i / 2] >> 2) & 3) as i32;
-            let qn_low = ((ql[i] & 15) as i32 | (high_low << 4)) - 32;
-            let qn_high = ((ql[i] >> 4) as i32 | (high_high << 4)) - 32;
-            out[sb * QK_K + i] = d * scale as f32 * qn_low as f32;
-            out[sb * QK_K + i + 128] = d * scale as f32 * qn_high as f32;
+        let blk = &row_slice[sb * BLOCK_Q6_K..(sb + 1) * BLOCK_Q6_K];
+        let ql_all = &blk[0..128];
+        let qh_all = &blk[128..192];
+        let sc_all = &blk[192..208];
+        let d = f16_le(&blk[208..210]);
+        let y_all = &mut out[sb * QK_K..(sb + 1) * QK_K];
+
+        for half in 0..2 {
+            let ql = &ql_all[half * 64..(half + 1) * 64];
+            let qh = &qh_all[half * 32..(half + 1) * 32];
+            let sc = &sc_all[half * 8..(half + 1) * 8];
+            let y = &mut y_all[half * 128..(half + 1) * 128];
+
+            for l in 0..32 {
+                let is = l / 16;
+                let q1 = ((ql[l] & 0x0F) | (((qh[l] >> 0) & 3) << 4)) as i32 - 32;
+                let q2 = ((ql[l + 32] & 0x0F) | (((qh[l] >> 2) & 3) << 4)) as i32 - 32;
+                let q3 = ((ql[l] >> 4) | (((qh[l] >> 4) & 3) << 4)) as i32 - 32;
+                let q4 = ((ql[l + 32] >> 4) | (((qh[l] >> 6) & 3) << 4)) as i32 - 32;
+
+                y[l] = d * (sc[is] as i8 as f32) * (q1 as f32);
+                y[l + 32] = d * (sc[is + 2] as i8 as f32) * (q2 as f32);
+                y[l + 64] = d * (sc[is + 4] as i8 as f32) * (q3 as f32);
+                y[l + 96] = d * (sc[is + 6] as i8 as f32) * (q4 as f32);
+            }
         }
     }
 }
@@ -612,43 +684,122 @@ fn dequant_q6_k_row(cols: usize, row: usize, blocks: &[u8], out: &mut [f32]) {
 mod k_quant_tests {
     use super::*;
 
-    fn f32_to_f16(v: f32) -> u16 {
-        ((v.to_bits() >> 16) & 0xffff) as u16
+    fn f32_to_f16_ieee(val: f32) -> u16 {
+        let bits = val.to_bits();
+        let sign = ((bits >> 16) & 0x8000) as u16;
+        let exp = ((bits >> 23) & 0xFF) as i32 - 127;
+        let mant = bits & 0x007F_FFFF;
+        if exp > 15 {
+            sign | 0x7C00
+        } else if exp < -24 {
+            sign
+        } else if exp < -14 {
+            let full_mant = (0x0080_0000 | mant) >> ((-14 - exp) + 13);
+            sign | (full_mant as u16)
+        } else {
+            let e16 = ((exp + 15) as u16) << 10;
+            let m16 = (mant >> 13) as u16;
+            sign | e16 | m16
+        }
     }
 
     #[test]
-    fn q4_k_dequant_matvec_matches_f32_reference() {
+    fn f16_le_decodes_normals_and_subnormals() {
+        assert!((f16_le(&0x3C00u16.to_le_bytes()) - 1.0).abs() < 1e-6);
+        assert!((f16_le(&0xBC00u16.to_le_bytes()) + 1.0).abs() < 1e-6);
+        // Smallest positive IEEE 754 binary16 subnormal: 2^-24
+        let sub_expected = 2.0f32.powi(-24);
+        assert!((f16_le(&0x0001u16.to_le_bytes()) - sub_expected).abs() < 1e-10);
+        // Larger subnormal: mant=512 -> 2^-15
+        assert!((f16_le(&0x0200u16.to_le_bytes()) - 2.0f32.powi(-15)).abs() < 1e-8);
+    }
+
+    #[test]
+    fn q4_k_dequant_matches_ggml_high_bits_and_split_nibbles() {
         let mut block = vec![0u8; BLOCK_Q4_K];
-        block[0..2].copy_from_slice(&f32_to_f16(1.0).to_le_bytes());
-        block[2..4].copy_from_slice(&f32_to_f16(0.5).to_le_bytes());
-        block[4..12].fill(2);
-        for (i, b) in block[16..144].iter_mut().enumerate() {
-            *b = if i & 1 == 0 { 0x21 } else { 0x43 };
+        block[0..2].copy_from_slice(&f32_to_f16_ieee(1.0).to_le_bytes()); // d = 1.0
+        block[2..4].copy_from_slice(&f32_to_f16_ieee(0.5).to_le_bytes()); // dmin = 0.5
+        // Set upper 2 bits in scales[0..8] and low/high nibbles in scales[8..12] so j >= 4 scales & mins are exercised:
+        // j=0: sc=2, m=3; j=4: sc = (scales[8]&0xF) | ((scales[0]>>6)<<4) = 1 | (1<<4) = 17,
+        //                     m  = (scales[8]>>4)  | ((scales[4]>>6)<<4) = 2 | (3<<4) = 50.
+        block[4] = 2 | (1 << 6);   // scales[0]: j=0 sc=2, high2 for sc[4]=1
+        block[8] = 3 | (3 << 6);   // scales[4]: j=0 m=3, high2 for m[4]=3
+        block[12] = 1 | (2 << 4);  // scales[8]: low4 for sc[4]=1, high4 for m[4]=2
+        // First 32 bytes of qs -> chunk 0: low nibble = 5 (elems 0..31), high nibble = 9 (elems 32..63)
+        for b in &mut block[16..48] {
+            *b = 0x95;
+        }
+        // Third 32 bytes of qs -> chunk 2 (j=4, j=5): low nibble = 4 (elems 128..159), high nibble = 0 (elems 160..191)
+        for b in &mut block[80..112] {
+            *b = 0x04;
         }
         let matrix = WeightMatrix::Q4_K { rows: 1, cols: 256, blocks: block };
-        let x = vec![1.0f32; 256];
         let mut deq = vec![0.0f32; 256];
-        let mut out = vec![0.0f32; 1];
         matrix.dequantize_row(0, &mut deq);
+
+        // Chunk 0 low (j=0): 1.0 * 2 * 5 - 0.5 * 3 = 8.5
+        assert!((deq[0] - 8.5).abs() < 1e-4);
+        assert!((deq[31] - 8.5).abs() < 1e-4);
+        // Chunk 0 high (j=1): sc=0, m=0 -> 0.0
+        assert!((deq[32] - 0.0).abs() < 1e-4);
+        // Chunk 2 low (j=4): sc=17, m=50, q=4 -> 1.0 * 17 * 4 - 0.5 * 50 = 43.0
+        assert!((deq[128] - 43.0).abs() < 1e-4);
+        assert!((deq[159] - 43.0).abs() < 1e-4);
+
+        let mut x = vec![0.0f32; 256];
+        x[0] = 1.0;
+        x[128] = 1.0;
+        let mut out = vec![0.0f32; 1];
         matrix.matvec(&x, &mut out, 1);
-        let reference: f32 = deq.iter().zip(&x).map(|(&w, &v)| w * v).sum();
-        assert!((out[0] - reference).abs() < 0.2);
+        assert!((out[0] - 51.5).abs() < 0.2);
     }
 
     #[test]
-    fn q6_k_dequant_matvec_matches_f32_reference() {
+    fn q6_k_dequant_matches_ggml_two_halves_and_qh_bits() {
         let mut block = vec![0u8; BLOCK_Q6_K];
-        block[208..210].copy_from_slice(&f32_to_f16(1.0).to_le_bytes());
-        block[192..208].fill(1);
-        block[0..128].fill(32);
-        block[128..192].fill(0);
+        block[208..210].copy_from_slice(&f32_to_f16_ieee(1.0).to_le_bytes()); // d = 1.0
+        // First half scales: sc[0] = 2, sc[2] = -3, sc[4] = 1, sc[6] = 4
+        block[192] = 2u8;
+        block[194] = (-3i8) as u8;
+        block[196] = 1u8;
+        block[198] = 4u8;
+        // Second half scales: sc[8 + 0] = 5 (distinct from sc[0]=2)
+        block[200] = 5u8;
+
+        // First half l=0: ql[0] = 0x53 (q1 low=3, q3 low=5), ql[32] = 0x24 (q2 low=4, q4 low=2)
+        block[0] = 0x53;
+        block[32] = 0x24;
+        // qh[0]: bits 0..1=2 (q1+=32 -> 35-32=3), bits 2..3=1 (q2+=16 -> 20-32=-12),
+        //        bits 4..5=3 (q3+=48 -> 53-32=21), bits 6..7=2 (q4+=32 -> 34-32=2)
+        block[128] = (2 << 0) | (1 << 2) | (3 << 4) | (2 << 6);
+
+        // Second half l=0 (half=1 -> ql_all[64], qh_all[32]):
+        block[64] = 0x04; // low nibble = 4 -> q1 = 4 + (2<<4) - 32 = 36 - 32 = 4
+        block[160] = 2;   // qh bits 0..1 = 2
+
         let matrix = WeightMatrix::Q6_K { rows: 1, cols: 256, blocks: block };
-        let x = vec![0.5f32; 256];
         let mut deq = vec![0.0f32; 256];
-        let mut out = vec![0.0f32; 1];
         matrix.dequantize_row(0, &mut deq);
+
+        assert!((deq[0] - 6.0).abs() < 1e-4);   // sc[0]=2 * 3 = 6
+        assert!((deq[32] - 36.0).abs() < 1e-4); // sc[2]=-3 * -12 = 36
+        assert!((deq[64] - 21.0).abs() < 1e-4); // sc[4]=1 * 21 = 21
+        assert!((deq[96] - 8.0).abs() < 1e-4);  // sc[6]=4 * 2 = 8
+        assert!((deq[128] - 20.0).abs() < 1e-4);// sc[8]=5 * 4 = 20
+
+        let mut x = vec![0.0f32; 256];
+        x[0] = 1.0;
+        x[128] = 1.0;
+        let mut out = vec![0.0f32; 1];
         matrix.matvec(&x, &mut out, 1);
-        let reference: f32 = deq.iter().zip(&x).map(|(&w, &v)| w * v).sum();
-        assert!((out[0] - reference).abs() < 0.1);
+        assert!((out[0] - 26.0).abs() < 0.2);
+    }
+
+    #[test]
+    fn undersized_k_quant_dequantize_row_zeroes_without_panic() {
+        let matrix = WeightMatrix::Q4_K { rows: 1, cols: 256, blocks: vec![0u8; 8] };
+        let mut out = vec![1.0f32; 256];
+        matrix.dequantize_row(0, &mut out);
+        assert!(out.iter().all(|&v| v == 0.0));
     }
 }

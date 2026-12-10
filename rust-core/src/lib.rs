@@ -1,6 +1,7 @@
 pub mod config;
 pub mod gguf;
 pub mod jni_bridge;
+pub mod memory_index;
 pub mod model;
 pub mod npu_qnn;
 pub mod quant;

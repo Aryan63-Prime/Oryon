@@ -1,0 +1,315 @@
+package com.oryon.ai.agent
+
+object SlashCommandRegistry {
+
+    private val alarmTimeRegex = Regex("^(\\d{1,2}):(\\d{2})$")
+    private val whitespaceRegex = Regex("\\s+")
+    private val trailingPunctuationRegex = Regex("[?!.,।]+$")
+
+    @Volatile
+    private var compiledWorkflows: List<CompiledWorkflow> = emptyList()
+
+    val commands: List<SlashCommandSpec> = listOf(
+        SlashCommandSpec(
+            command = "/flash",
+            aliases = listOf("/torch"),
+            usage = "/flash on | off",
+            description = "Toggle camera flashlight instantly (0 LLM tokens)",
+            riskLevel = ActionRiskLevel.SAFE_REVERSIBLE,
+        ),
+        SlashCommandSpec(
+            command = "/dnd",
+            aliases = listOf("/silent"),
+            usage = "/dnd on | off",
+            description = "Toggle Do Not Disturb mode with Undo receipt",
+            riskLevel = ActionRiskLevel.SAFE_REVERSIBLE,
+        ),
+        SlashCommandSpec(
+            command = "/alarm",
+            aliases = emptyList(),
+            usage = "/alarm HH:MM [label]",
+            description = "Set a device alarm (24h format)",
+            riskLevel = ActionRiskLevel.SAFE_REVERSIBLE,
+        ),
+        SlashCommandSpec(
+            command = "/status",
+            aliases = listOf("/device"),
+            usage = "/status",
+            description = "Read live battery, RAM, thermal & DND status",
+            riskLevel = ActionRiskLevel.SAFE_READ_ONLY,
+        ),
+        SlashCommandSpec(
+            command = "/screen",
+            aliases = listOf("/read"),
+            usage = "/screen",
+            description = "Capture privacy-filtered active screen snapshot",
+            riskLevel = ActionRiskLevel.SAFE_READ_ONLY,
+        ),
+        SlashCommandSpec(
+            command = "/open",
+            aliases = emptyList(),
+            usage = "/open <app name>",
+            description = "Launch an installed app by name",
+            riskLevel = ActionRiskLevel.SAFE_REVERSIBLE,
+        ),
+        SlashCommandSpec(
+            command = "/sms",
+            aliases = emptyList(),
+            usage = "/sms <recipient> <message>",
+            description = "Prepare an SMS draft (requires confirmation)",
+            riskLevel = ActionRiskLevel.EXTERNAL_CONFIRM,
+        ),
+        SlashCommandSpec(
+            command = "/remember",
+            aliases = listOf("/note"),
+            usage = "/remember <text>",
+            description = "Save encrypted note to offline Second Brain (0 tok)",
+            riskLevel = ActionRiskLevel.SAFE_REVERSIBLE,
+        ),
+        SlashCommandSpec(
+            command = "/recall",
+            aliases = listOf("/memory"),
+            usage = "/recall <query>",
+            description = "Search encrypted Second Brain memories (0 tok)",
+            riskLevel = ActionRiskLevel.SAFE_READ_ONLY,
+        ),
+        SlashCommandSpec(
+            command = "/forget",
+            aliases = emptyList(),
+            usage = "/forget <query>",
+            description = "Delete matching memories from Second Brain (0 tok)",
+            riskLevel = ActionRiskLevel.SAFE_REVERSIBLE,
+        ),
+    )
+
+    fun isBuiltInCommand(slashName: String): Boolean {
+        val norm = "/" + slashName.trim().removePrefix("/").lowercase()
+        return commands.any { spec ->
+            spec.command.equals(norm, ignoreCase = true) ||
+                spec.aliases.any { it.equals(norm, ignoreCase = true) }
+        }
+    }
+
+    fun setCompiledWorkflows(workflows: List<CompiledWorkflow>) {
+        compiledWorkflows = workflows.filterNot { isBuiltInCommand(it.slashCommand) }
+    }
+
+    fun getCompiledWorkflows(): List<CompiledWorkflow> = compiledWorkflows
+
+    fun allCommands(): List<SlashCommandSpec> {
+        val macroSpecs = compiledWorkflows.map { wf ->
+            SlashCommandSpec(
+                command = wf.slashCommand,
+                aliases = emptyList(),
+                usage = wf.slashCommand,
+                description = "Macro (${wf.steps.size} steps): ${wf.title} · 0 tok",
+                riskLevel = if (wf.requiresConfirmation) {
+                    ActionRiskLevel.EXTERNAL_CONFIRM
+                } else {
+                    ActionRiskLevel.SAFE_REVERSIBLE
+                },
+            )
+        }
+        return commands + macroSpecs
+    }
+
+    fun filterSuggestions(input: String): List<SlashCommandSpec> {
+        if (!input.startsWith("/")) return emptyList()
+        val token = input.substringBefore(" ").lowercase()
+        return allCommands().filter { spec ->
+            spec.command.startsWith(token) || spec.aliases.any { it.startsWith(token) }
+        }
+    }
+
+    fun findWorkflowBySlash(input: String): CompiledWorkflow? {
+        val trimmed = input.trim()
+        if (!trimmed.startsWith("/")) return null
+        val cmd = trimmed.substringBefore(" ").lowercase()
+        if (isBuiltInCommand(cmd)) return null
+        return compiledWorkflows.firstOrNull { it.slashCommand.equals(cmd, ignoreCase = true) }
+    }
+
+    fun findWorkflowByTrigger(input: String): CompiledWorkflow? {
+        val normalizedInput = normalizeTriggerText(input)
+        if (normalizedInput.isEmpty() || normalizedInput.startsWith("/")) return null
+        return compiledWorkflows.firstOrNull { wf ->
+            val titleMatch = wf.title.trim()
+                .takeIf { it.isNotEmpty() && !it.startsWith("/") }
+                ?.let { normalizeTriggerText(it) == normalizedInput } == true
+            val goalMatch = wf.originalGoalPrompt.trim()
+                .takeIf { it.isNotEmpty() }
+                ?.let { normalizeTriggerText(it) == normalizedInput } == true
+            val triggerMatch = wf.triggerPhrases.any { phrase ->
+                normalizeTriggerText(phrase) == normalizedInput
+            }
+            triggerMatch || goalMatch || titleMatch
+        }
+    }
+
+    private fun normalizeTriggerText(raw: String): String =
+        raw.trim()
+            .lowercase()
+            .replace(whitespaceRegex, " ")
+            .replace(trailingPunctuationRegex, "")
+            .trim()
+
+    fun parse(input: String, language: UserLanguage, startNs: Long): DecisionRouteResult? {
+        val trimmed = input.trim()
+        if (!trimmed.startsWith("/")) return null
+        val parts = trimmed.split(whitespaceRegex, limit = 3)
+        val cmd = parts[0].lowercase()
+        val arg1 = parts.getOrNull(1)?.lowercase().orEmpty()
+        val rest = parts.getOrNull(2).orEmpty().trim()
+        val elapsedMs = ((System.nanoTime() - startNs) / 1_000_000L).coerceAtLeast(1L)
+
+        return when (cmd) {
+            "/flash", "/torch" -> {
+                val enabled = parseBooleanStateArg(arg1) ?: return null
+                DecisionRouteResult(
+                    intent = RouteIntent.DIRECT_TOOL,
+                    riskLevel = ActionRiskLevel.SAFE_REVERSIBLE,
+                    confidence = 1.0f,
+                    language = language,
+                    tier = RouterTier.SLASH_COMMAND,
+                    latencyMs = elapsedMs,
+                    directTool = ToolDispatchSpec("toggle_flashlight", mapOf("enabled" to enabled)),
+                    rationale = "Exact slash command",
+                )
+            }
+            "/dnd", "/silent" -> {
+                val enabled = parseBooleanStateArg(arg1) ?: return null
+                DecisionRouteResult(
+                    intent = RouteIntent.DIRECT_TOOL,
+                    riskLevel = ActionRiskLevel.SAFE_REVERSIBLE,
+                    confidence = 1.0f,
+                    language = language,
+                    tier = RouterTier.SLASH_COMMAND,
+                    latencyMs = elapsedMs,
+                    directTool = ToolDispatchSpec("set_do_not_disturb", mapOf("enabled" to enabled)),
+                    rationale = "Exact slash command",
+                )
+            }
+            "/alarm" -> {
+                val match = alarmTimeRegex.matchEntire(arg1) ?: return null
+                val hour = match.groupValues[1].toIntOrNull()?.takeIf { it in 0..23 } ?: return null
+                val minute = match.groupValues[2].toIntOrNull()?.takeIf { it in 0..59 } ?: return null
+                DecisionRouteResult(
+                    intent = RouteIntent.DIRECT_TOOL,
+                    riskLevel = ActionRiskLevel.SAFE_REVERSIBLE,
+                    confidence = 1.0f,
+                    language = language,
+                    tier = RouterTier.SLASH_COMMAND,
+                    latencyMs = elapsedMs,
+                    directTool = ToolDispatchSpec(
+                        "set_alarm",
+                        mapOf(
+                            "hour" to hour.toString(),
+                            "minute" to minute.toString(),
+                            "label" to rest.ifBlank { "Oryon Alarm" },
+                        ),
+                    ),
+                    rationale = "Exact slash command",
+                )
+            }
+            "/status", "/device" -> DecisionRouteResult(
+                intent = RouteIntent.DIRECT_TOOL,
+                riskLevel = ActionRiskLevel.SAFE_READ_ONLY,
+                confidence = 1.0f,
+                language = language,
+                tier = RouterTier.SLASH_COMMAND,
+                latencyMs = elapsedMs,
+                directTool = ToolDispatchSpec("get_device_status"),
+                rationale = "Exact slash command",
+            )
+            "/screen", "/read" -> DecisionRouteResult(
+                intent = RouteIntent.DIRECT_TOOL,
+                riskLevel = ActionRiskLevel.SAFE_READ_ONLY,
+                confidence = 1.0f,
+                language = language,
+                tier = RouterTier.SLASH_COMMAND,
+                latencyMs = elapsedMs,
+                directTool = ToolDispatchSpec("read_active_screen"),
+                rationale = "Exact slash command",
+            )
+            "/open" -> {
+                val appName = trimmed.drop(cmd.length).trim()
+                if (appName.isEmpty()) return null
+                DecisionRouteResult(
+                    intent = RouteIntent.DIRECT_TOOL,
+                    riskLevel = ActionRiskLevel.SAFE_REVERSIBLE,
+                    confidence = 0.98f,
+                    language = language,
+                    tier = RouterTier.SLASH_COMMAND,
+                    latencyMs = elapsedMs,
+                    directTool = ToolDispatchSpec("open_app", mapOf("app_name" to appName)),
+                    rationale = "Exact slash command",
+                )
+            }
+            "/sms" -> {
+                if (arg1.isEmpty() || rest.isBlank()) return null
+                DecisionRouteResult(
+                    intent = RouteIntent.DIRECT_TOOL,
+                    riskLevel = ActionRiskLevel.EXTERNAL_CONFIRM,
+                    confidence = 1.0f,
+                    language = language,
+                    tier = RouterTier.SLASH_COMMAND,
+                    latencyMs = elapsedMs,
+                    directTool = ToolDispatchSpec(
+                        "prepare_sms_draft",
+                        mapOf("recipient" to parts[1], "message" to rest),
+                    ),
+                    rationale = "External SMS requires user confirmation",
+                )
+            }
+            "/remember", "/note" -> {
+                val noteText = trimmed.drop(cmd.length).trim()
+                if (noteText.isEmpty()) return null
+                DecisionRouteResult(
+                    intent = RouteIntent.DIRECT_TOOL,
+                    riskLevel = ActionRiskLevel.SAFE_REVERSIBLE,
+                    confidence = 1.0f,
+                    language = language,
+                    tier = RouterTier.SLASH_COMMAND,
+                    latencyMs = elapsedMs,
+                    directTool = ToolDispatchSpec("memory_remember", mapOf("text" to noteText)),
+                    rationale = "Encrypted Second Brain memory store",
+                )
+            }
+            "/recall", "/memory" -> {
+                val query = trimmed.drop(cmd.length).trim()
+                if (query.isEmpty()) return null
+                DecisionRouteResult(
+                    intent = RouteIntent.DIRECT_TOOL,
+                    riskLevel = ActionRiskLevel.SAFE_READ_ONLY,
+                    confidence = 1.0f,
+                    language = language,
+                    tier = RouterTier.SLASH_COMMAND,
+                    latencyMs = elapsedMs,
+                    directTool = ToolDispatchSpec("memory_recall", mapOf("query" to query)),
+                    rationale = "Encrypted Second Brain vector + temporal recall",
+                )
+            }
+            "/forget" -> {
+                val query = trimmed.drop(cmd.length).trim()
+                if (query.isEmpty()) return null
+                DecisionRouteResult(
+                    intent = RouteIntent.DIRECT_TOOL,
+                    riskLevel = ActionRiskLevel.SAFE_REVERSIBLE,
+                    confidence = 1.0f,
+                    language = language,
+                    tier = RouterTier.SLASH_COMMAND,
+                    latencyMs = elapsedMs,
+                    directTool = ToolDispatchSpec("memory_forget", mapOf("query" to query)),
+                    rationale = "Encrypted Second Brain selective erase",
+                )
+            }
+            else -> null
+        }
+    }
+
+    private fun parseBooleanStateArg(arg: String): String? = when (arg) {
+        "on", "true", "1", "chalu", "चालू" -> "true"
+        "off", "false", "0", "band", "बंद" -> "false"
+        else -> null
+    }
+}

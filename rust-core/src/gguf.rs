@@ -31,6 +31,7 @@ enum GgufVal {
     U32(u32),
     I32(i32),
     F32(f32),
+    F64(f64),
     Bool(bool),
     Str(String),
     StrArray(Vec<String>),
@@ -139,6 +140,8 @@ pub fn load_gguf<P: AsRef<Path>>(path: P, max_seq_cap: usize) -> io::Result<(Tra
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Missing head_count"))? as usize;
     let n_kv_heads = get_u32(&meta, &format!("{}.attention.head_count_kv", arch))
         .unwrap_or(n_heads as u32) as usize;
+    let head_dim_override = get_u32(&meta, &format!("{}.attention.key_length", arch))
+        .map(|v| v as usize);
     let rope_theta = get_f32(&meta, &format!("{}.rope.freq_base", arch)).unwrap_or(10000.0);
     let rms_eps = get_f32(&meta, &format!("{}.attention.layer_norm_rms_epsilon", arch)).unwrap_or(1e-5);
     let ctx_len = get_u32(&meta, &format!("{}.context_length", arch)).unwrap_or(2048) as usize;
@@ -185,8 +188,21 @@ pub fn load_gguf<P: AsRef<Path>>(path: P, max_seq_cap: usize) -> io::Result<(Tra
             "GGUF bos_token_id or eos_token_id out of vocabulary bounds",
         ));
     }
+    let tokenizer_merges: &[String] = match meta.get("tokenizer.ggml.merges") {
+        Some(GgufVal::StrArray(arr)) => arr.as_slice(),
+        _ => &[],
+    };
+    let tokenizer_model = get_str(&meta, "tokenizer.ggml.model");
+    let unk_id = get_u32(&meta, "tokenizer.ggml.unknown_token_id");
     let add_bos = get_bool(&meta, "tokenizer.ggml.add_bos_token").unwrap_or(true);
-    let tokenizer = BpeTokenizer::from_gguf_vocab(vocab_tokens, bos_id, eos_id);
+    let tokenizer = BpeTokenizer::from_gguf_metadata(
+        vocab_tokens,
+        tokenizer_merges,
+        tokenizer_model,
+        bos_id,
+        eos_id,
+        unk_id,
+    );
 
     let token_embedding = read_weight_matrix(
         &mut r,
@@ -219,6 +235,7 @@ pub fn load_gguf<P: AsRef<Path>>(path: P, max_seq_cap: usize) -> io::Result<(Tra
         n_layers,
         n_heads,
         n_kv_heads,
+        head_dim_override,
         max_seq_len,
         rope_theta,
         rms_eps,
@@ -228,16 +245,17 @@ pub fn load_gguf<P: AsRef<Path>>(path: P, max_seq_cap: usize) -> io::Result<(Tra
     config.validate()?;
     tokenizer.validate_for_vocab_size(vocab_size)?;
 
+    let q_dim = config.q_dim();
     let kv_dim = config.kv_dim();
     let mut layers = Vec::with_capacity(n_layers);
     for l in 0..n_layers {
         let p = format!("blk.{}", l);
         layers.push(LayerWeights {
             attn_norm: read_norm_vec(&mut r, &tensors, data_start, mmap_len, &format!("{}.attn_norm.weight", p), dim)?,
-            wq: read_weight_matrix(&mut r, &tensors, data_start, mmap_len, &format!("{}.attn_q.weight", p), dim, dim, &mmap)?,
+            wq: read_weight_matrix(&mut r, &tensors, data_start, mmap_len, &format!("{}.attn_q.weight", p), q_dim, dim, &mmap)?,
             wk: read_weight_matrix(&mut r, &tensors, data_start, mmap_len, &format!("{}.attn_k.weight", p), kv_dim, dim, &mmap)?,
             wv: read_weight_matrix(&mut r, &tensors, data_start, mmap_len, &format!("{}.attn_v.weight", p), kv_dim, dim, &mmap)?,
-            wo: read_weight_matrix(&mut r, &tensors, data_start, mmap_len, &format!("{}.attn_output.weight", p), dim, dim, &mmap)?,
+            wo: read_weight_matrix(&mut r, &tensors, data_start, mmap_len, &format!("{}.attn_output.weight", p), dim, q_dim, &mmap)?,
             ffn_norm: read_norm_vec(&mut r, &tensors, data_start, mmap_len, &format!("{}.ffn_norm.weight", p), dim)?,
             w_gate: read_weight_matrix(&mut r, &tensors, data_start, mmap_len, &format!("{}.ffn_gate.weight", p), hidden_dim, dim, &mmap)?,
             w_up: read_weight_matrix(&mut r, &tensors, data_start, mmap_len, &format!("{}.ffn_up.weight", p), hidden_dim, dim, &mmap)?,
@@ -637,9 +655,13 @@ fn read_gguf_val(r: &mut Cursor<&[u8]>, vtype: u32, mmap_len: usize, depth: usiz
                 Ok(GgufVal::Other)
             }
         }
-        10 | 11 | 12 => {
+        10 | 11 => {
             let _ = read_u64(r)?;
             Ok(GgufVal::Other)
+        }
+        12 => {
+            let bits = read_u64(r)?;
+            Ok(GgufVal::F64(f64::from_bits(bits)))
         }
         _ => Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -658,7 +680,8 @@ fn get_u32(m: &HashMap<String, GgufVal>, k: &str) -> Option<u32> {
 
 fn get_f32(m: &HashMap<String, GgufVal>, k: &str) -> Option<f32> {
     match m.get(k) {
-        Some(GgufVal::F32(v)) => Some(*v),
+        Some(GgufVal::F32(v)) if v.is_finite() => Some(*v),
+        Some(GgufVal::F64(v)) if v.is_finite() && (*v as f32).is_finite() => Some(*v as f32),
         _ => None,
     }
 }
@@ -832,5 +855,96 @@ mod tests {
         let trunc = load_gguf(&p_trunc, 16);
         let _ = std::fs::remove_file(&p_trunc);
         assert!(trunc.is_err());
+    }
+
+    #[test]
+    fn loads_f64_metadata_key_length_and_gguf_merges_end_to_end() {
+        // dim=2, n_heads=2, n_kv_heads=1, key_length=2 => q_dim=4 (!= dim), kv_dim=2, hidden=2, vocab=8
+        let t_names = [
+            ("token_embd.weight", vec![2u64, 8u64], 16 * 4),
+            ("output_norm.weight", vec![2u64], 2 * 4),
+            ("blk.0.attn_norm.weight", vec![2u64], 2 * 4),
+            ("blk.0.attn_q.weight", vec![2u64, 4u64], 8 * 4),
+            ("blk.0.attn_k.weight", vec![2u64, 2u64], 4 * 4),
+            ("blk.0.attn_v.weight", vec![2u64, 2u64], 4 * 4),
+            ("blk.0.attn_output.weight", vec![4u64, 2u64], 8 * 4),
+            ("blk.0.ffn_norm.weight", vec![2u64], 2 * 4),
+            ("blk.0.ffn_gate.weight", vec![2u64, 2u64], 4 * 4),
+            ("blk.0.ffn_up.weight", vec![2u64, 2u64], 4 * 4),
+            ("blk.0.ffn_down.weight", vec![2u64, 2u64], 4 * 4),
+        ];
+        let mut hdr = Vec::new();
+        hdr.extend_from_slice(b"GGUF");
+        hdr.extend_from_slice(&3u32.to_le_bytes());
+        hdr.extend_from_slice(&(t_names.len() as u64).to_le_bytes());
+        hdr.extend_from_slice(&15u64.to_le_bytes()); // kv_count
+
+        let push_u32_kv = |b: &mut Vec<u8>, k: &str, v: u32| {
+            push_str(b, k);
+            b.extend_from_slice(&4u32.to_le_bytes());
+            b.extend_from_slice(&v.to_le_bytes());
+        };
+        let push_f64_kv = |b: &mut Vec<u8>, k: &str, v: f64| {
+            push_str(b, k);
+            b.extend_from_slice(&12u32.to_le_bytes());
+            b.extend_from_slice(&v.to_bits().to_le_bytes());
+        };
+        let push_str_kv = |b: &mut Vec<u8>, k: &str, v: &str| {
+            push_str(b, k);
+            b.extend_from_slice(&8u32.to_le_bytes());
+            push_str(b, v);
+        };
+
+        push_str_kv(&mut hdr, "general.architecture", "gemma3");
+        push_u32_kv(&mut hdr, "gemma3.embedding_length", 2);
+        push_u32_kv(&mut hdr, "gemma3.feed_forward_length", 2);
+        push_u32_kv(&mut hdr, "gemma3.block_count", 1);
+        push_u32_kv(&mut hdr, "gemma3.attention.head_count", 2);
+        push_u32_kv(&mut hdr, "gemma3.attention.head_count_kv", 1);
+        push_u32_kv(&mut hdr, "gemma3.attention.key_length", 2);
+        push_f64_kv(&mut hdr, "gemma3.rope.freq_base", 1_000_000.0);
+        push_f64_kv(&mut hdr, "gemma3.attention.layer_norm_rms_epsilon", 1e-6);
+        push_u32_kv(&mut hdr, "gemma3.context_length", 16);
+        push_u32_kv(&mut hdr, "tokenizer.ggml.bos_token_id", 1);
+        push_u32_kv(&mut hdr, "tokenizer.ggml.eos_token_id", 2);
+        push_u32_kv(&mut hdr, "tokenizer.ggml.unknown_token_id", 0);
+        push_str(&mut hdr, "tokenizer.ggml.tokens");
+        hdr.extend_from_slice(&9u32.to_le_bytes());
+        hdr.extend_from_slice(&8u32.to_le_bytes());
+        hdr.extend_from_slice(&8u64.to_le_bytes());
+        for tok in ["<unk>", "<bos>", "<eos>", "a", "b", "ab", "<0x0A>", "<0xE0>"] {
+            push_str(&mut hdr, tok);
+        }
+        push_str(&mut hdr, "tokenizer.ggml.merges");
+        hdr.extend_from_slice(&9u32.to_le_bytes());
+        hdr.extend_from_slice(&8u32.to_le_bytes());
+        hdr.extend_from_slice(&1u64.to_le_bytes());
+        push_str(&mut hdr, "a b");
+
+        let mut off = 0u64;
+        for (tname, dims, size) in &t_names {
+            push_str(&mut hdr, tname);
+            hdr.extend_from_slice(&(dims.len() as u32).to_le_bytes());
+            for &d in dims {
+                hdr.extend_from_slice(&d.to_le_bytes());
+            }
+            hdr.extend_from_slice(&GGML_TYPE_F32.to_le_bytes());
+            hdr.extend_from_slice(&off.to_le_bytes());
+            off += *size as u64;
+        }
+        while hdr.len() % 32 != 0 {
+            hdr.push(0);
+        }
+        hdr.extend(vec![0u8; off as usize]);
+
+        let p = write_temp_gguf("f64_keylen_merges", &hdr);
+        let res = load_gguf(&p, 16);
+        let _ = std::fs::remove_file(&p);
+        let (model, tok) = res.expect("F64 metadata + key_length + merges GGUF should load");
+        assert_eq!(model.config.head_dim_override, Some(2));
+        assert_eq!(model.config.q_dim(), 4);
+        assert!((model.config.rope_theta - 1_000_000.0).abs() < 1.0);
+        assert!((model.config.rms_eps - 1e-6).abs() < 1e-9);
+        assert_eq!(tok.encode("ab\n", true), vec![1, 5, 6]);
     }
 }

@@ -167,19 +167,21 @@ internal fun prepareImageAttachmentFromUri(
 
 internal fun createCameraCaptureFile(context: Context): File {
     pruneChatMediaCache(context)
-    val mediaDir = File(context.cacheDir, "chat_media").apply { mkdirs() }
-    return File(mediaDir, "cam_raw_${UUID.randomUUID().toString().take(8)}.jpg")
+    val sharedMediaDir = File(context.cacheDir, "shared_media").apply { mkdirs() }
+    return File(sharedMediaDir, "cam_raw_${UUID.randomUUID().toString().take(8)}.jpg")
 }
 
 internal fun pruneChatMediaCache(context: Context, clearAll: Boolean = false) {
-    val mediaDir = File(context.cacheDir, "chat_media")
-    if (!mediaDir.exists()) return
-    val files = mediaDir.listFiles()?.toList().orEmpty()
+    val chatMediaDir = File(context.cacheDir, "chat_media")
+    val sharedMediaDir = File(context.cacheDir, "shared_media")
+    val dirs = listOf(chatMediaDir, sharedMediaDir).filter { it.exists() }
+    if (dirs.isEmpty()) return
     if (clearAll) {
-        files.forEach { it.delete() }
+        dirs.forEach { dir -> dir.listFiles()?.forEach { it.delete() } }
         return
     }
     val now = System.currentTimeMillis()
+    val files = dirs.flatMap { it.listFiles()?.toList().orEmpty() }
     val survivors = files.filter { file ->
         val tooOld = now - file.lastModified() > MAX_MEDIA_AGE_MS
         val isRawTemp = file.name.startsWith("cam_raw_") && now - file.lastModified() > 5 * 60_000L

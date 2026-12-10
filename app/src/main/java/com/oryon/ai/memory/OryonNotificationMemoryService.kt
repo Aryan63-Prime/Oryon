@@ -1,0 +1,151 @@
+package com.oryon.ai.memory
+
+import android.app.Notification
+import android.content.ComponentName
+import android.content.Context
+import android.content.Intent
+import android.provider.Settings
+import android.service.notification.NotificationListenerService
+import android.service.notification.StatusBarNotification
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
+
+/**
+ * Shared process-wide holder so [MainActivity] and [OryonNotificationMemoryService]
+ * operate on one Mutex-synchronized [SecondBrainRepository] instance and user opt-in state.
+ */
+object SecondBrainRuntime {
+    private const val PREFS_NAME = "oryon_second_brain_prefs"
+    private const val KEY_NOTIF_INDEXING_ENABLED = "second_brain_notif_enabled"
+    private const val KEY_RAG_RECALL_ENABLED = "second_brain_rag_enabled"
+
+    @Volatile
+    private var instance: SecondBrainRepository? = null
+
+    fun getRepository(context: Context): SecondBrainRepository {
+        instance?.let { return it }
+        return synchronized(this) {
+            instance ?: SecondBrainRepository(
+                store = EncryptedMemoryStore.forContext(context.applicationContext),
+            ).also { instance = it }
+        }
+    }
+
+    fun isNotificationIndexingEnabled(context: Context): Boolean =
+        context.applicationContext
+            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getBoolean(KEY_NOTIF_INDEXING_ENABLED, false)
+
+    fun setNotificationIndexingEnabled(context: Context, enabled: Boolean) {
+        context.applicationContext
+            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_NOTIF_INDEXING_ENABLED, enabled)
+            .apply()
+    }
+
+    fun isRagRecallEnabled(context: Context): Boolean =
+        context.applicationContext
+            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getBoolean(KEY_RAG_RECALL_ENABLED, true)
+
+    fun setRagRecallEnabled(context: Context, enabled: Boolean) {
+        context.applicationContext
+            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_RAG_RECALL_ENABLED, enabled)
+            .apply()
+    }
+
+    fun isNotificationListenerGranted(context: Context): Boolean {
+        val flat = ComponentName(
+            context.applicationContext,
+            OryonNotificationMemoryService::class.java,
+        ).flattenToString()
+        val enabled = runCatching {
+            Settings.Secure.getString(
+                context.applicationContext.contentResolver,
+                "enabled_notification_listeners",
+            )
+        }.getOrNull().orEmpty()
+        return enabled.split(':').any { it.equals(flat, ignoreCase = true) }
+    }
+
+    fun openNotificationListenerSettings(context: Context): Boolean = runCatching {
+        val intent = Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        context.startActivity(intent)
+        true
+    }.getOrDefault(false)
+}
+
+/**
+ * Opt-in offline NotificationListenerService for Oryon's encrypted Second Brain.
+ * Disabled by default via [SecondBrainRuntime.isNotificationIndexingEnabled], enforces
+ * [MemoryPrivacyFilter.isPackageBlocked] before reading notification extras, and drops any
+ * OTP/PIN/CVV/password content before hitting encrypted disk storage.
+ */
+class OryonNotificationMemoryService : NotificationListenerService() {
+
+    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    override fun onNotificationPosted(sbn: StatusBarNotification?) {
+        if (sbn == null) return
+        val appCtx = applicationContext
+        if (!SecondBrainRuntime.isNotificationIndexingEnabled(appCtx)) return
+
+        val pkg = sbn.packageName ?: return
+        if (pkg == packageName) return
+        if (sbn.isOngoing) return
+        if (MemoryPrivacyFilter.isPackageBlocked(pkg)) return
+
+        val notif = sbn.notification ?: return
+        val flags = notif.flags
+        if ((flags and Notification.FLAG_FOREGROUND_SERVICE) != 0) return
+        if ((flags and Notification.FLAG_ONGOING_EVENT) != 0) return
+        if ((flags and Notification.FLAG_GROUP_SUMMARY) != 0) return
+        if (notif.visibility == Notification.VISIBILITY_SECRET) return
+
+        val extras = notif.extras ?: return
+        val title = extras.getCharSequence(Notification.EXTRA_TITLE)?.toString()?.trim().orEmpty()
+        val bigText = extras.getCharSequence(Notification.EXTRA_BIG_TEXT)?.toString()?.trim().orEmpty()
+        val body = bigText.ifEmpty {
+            extras.getCharSequence(Notification.EXTRA_TEXT)?.toString()?.trim().orEmpty()
+        }
+        val combined = when {
+            title.isNotEmpty() && body.isNotEmpty() -> "$title: $body"
+            body.isNotEmpty() -> body
+            else -> title
+        }.trim()
+
+        if (!MemoryPrivacyFilter.shouldAllowIndexing(combined, pkg)) return
+
+        val sourceLabel = resolveAppLabel(appCtx, pkg)
+        val repo = SecondBrainRuntime.getRepository(appCtx)
+        serviceScope.launch {
+            repo.remember(
+                text = combined,
+                source = MemorySource.NOTIFICATION,
+                sourceLabel = sourceLabel,
+                sourcePackage = pkg,
+                nowMs = sbn.postTime.takeIf { it > 0L } ?: System.currentTimeMillis(),
+            )
+        }
+    }
+
+    override fun onDestroy() {
+        serviceScope.cancel()
+        super.onDestroy()
+    }
+
+    private fun resolveAppLabel(context: Context, packageName: String): String =
+        runCatching {
+            val pm = context.packageManager
+            val appInfo = pm.getApplicationInfo(packageName, 0)
+            pm.getApplicationLabel(appInfo).toString().trim()
+        }.getOrDefault(packageName).ifBlank { packageName }
+}

@@ -79,7 +79,11 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.oryon.ai.R
+import com.oryon.ai.agent.ActionRiskLevel
+import com.oryon.ai.agent.CompiledWorkflow
 import com.oryon.ai.agent.PendingPhoneAction
+import com.oryon.ai.agent.SlashCommandRegistry
+import com.oryon.ai.agent.ToolDispatchSpec
 import com.oryon.ai.ui.components.ChatMessage
 import com.oryon.ai.ui.components.OryonPrimaryPillButton
 import com.oryon.ai.ui.components.OryonSecondaryPillButton
@@ -98,6 +102,7 @@ enum class ActiveModalSheet {
     VERIFICATION,
     CONFIRM_PHONE_ACTION,
     ACCESSIBILITY_ONBOARDING,
+    SAVE_MACRO,
 }
 
 data class DeviceTelemetrySnapshot(
@@ -1569,12 +1574,17 @@ fun ConfirmPhoneActionSheetContent(
             Box(Modifier.fillMaxWidth().height(1.dp).background(OryonColors.BorderSubtle))
             VerifyParamRow("Message", action.message)
             Box(Modifier.fillMaxWidth().height(1.dp).background(OryonColors.BorderSubtle))
-            VerifyParamRow("Risk", "Risk · ${action.risk} (opens Messages composer)")
+            val riskNote = if (action.action == "Send SMS") {
+                "Risk · ${action.risk} (opens Messages composer)"
+            } else {
+                "Risk · ${action.risk} (requires your approval)"
+            }
+            VerifyParamRow("Risk", riskNote)
         }
 
         Spacer(modifier = Modifier.height(12.dp))
         Text(
-            text = "Cancel or dismissing this sheet logs 'Paused / Not attempted' cleanly without touching Messages.",
+            text = "Cancel or dismissing this sheet logs 'Paused / Not attempted' cleanly without executing the action.",
             color = OryonColors.Muted,
             fontSize = 11.5.sp,
             lineHeight = 16.sp,
@@ -1688,7 +1698,7 @@ fun AccessibilityOnboardingSheetContent(
             )
             VerifyParamRow("Activation", "Reads active window only when you ask")
             Box(Modifier.fillMaxWidth().height(1.dp).background(OryonColors.BorderSubtle))
-            VerifyParamRow("Exclusions", "Skips password & FLAG_SECURE views")
+            VerifyParamRow("Exclusions", "Skips password & sensitive (API 34+) views")
             Box(Modifier.fillMaxWidth().height(1.dp).background(OryonColors.BorderSubtle))
             VerifyParamRow("Processing", "100% offline · zero network upload")
         }
@@ -1719,6 +1729,222 @@ fun AccessibilityOnboardingSheetContent(
                     onOpenSettings()
                 },
                 modifier = Modifier.weight(0.60f),
+            )
+        }
+        Spacer(modifier = Modifier.height(8.dp))
+    }
+}
+
+/**
+ * Lightweight modal sheet allowing the user to name and persist a verified >= 2 step
+ * NPU agent trace as a 0-token deterministic slash macro in [WorkflowStore].
+ */
+@Composable
+fun SaveMacroSheetContent(
+    goalPrompt: String,
+    steps: List<ToolDispatchSpec>,
+    accentColor: Color,
+    onSave: (slashName: String, title: String, triggerPhrase: String) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val suggestedName = remember(goalPrompt) {
+        val rawWord = goalPrompt
+            .lowercase(Locale.US)
+            .split(Regex("[^a-z0-9]+"))
+            .firstOrNull { it.length >= 3 && it !in setOf("turn", "please", "set", "karo", "mera", "the", "and") }
+            ?: "macro"
+        val normalized = CompiledWorkflow.normalizeSlashName(rawWord)
+        if (SlashCommandRegistry.isBuiltInCommand(normalized)) "${normalized}_macro" else normalized
+    }
+    var slashName by remember(suggestedName) { mutableStateOf(suggestedName) }
+    var macroTitle by remember(goalPrompt) {
+        mutableStateOf(
+            goalPrompt.trim().take(36).ifBlank { "Compiled Macro" }
+        )
+    }
+    var triggerPhrase by remember(goalPrompt) {
+        mutableStateOf(goalPrompt.trim().take(80))
+    }
+
+    val normalizedPreview = CompiledWorkflow.normalizeSlashName(slashName)
+    val collidesWithBuiltIn = SlashCommandRegistry.isBuiltInCommand(normalizedPreview)
+    val hasExternalSteps = steps.any {
+        it.toolName in setOf("open_app", "click_element", "type_text", "prepare_sms_draft")
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .verticalScroll(rememberScrollState()),
+    ) {
+        Text(
+            text = "Save Instant Macro",
+            color = OryonColors.Primary,
+            fontSize = 20.sp,
+            fontWeight = FontWeight.Medium,
+        )
+        Spacer(modifier = Modifier.height(4.dp))
+        Text(
+            text = "${steps.size} verified local steps · runs in <100 ms with 0 LLM tokens",
+            color = OryonColors.Secondary,
+            fontSize = 12.5.sp,
+        )
+
+        Spacer(modifier = Modifier.height(14.dp))
+
+        Text(
+            text = "SLASH COMMAND",
+            color = OryonColors.Secondary,
+            fontSize = 9.5.sp,
+            fontWeight = FontWeight.Medium,
+            letterSpacing = 1.2.sp,
+        )
+        Spacer(modifier = Modifier.height(6.dp))
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(16.dp))
+                .background(OryonColors.Card)
+                .border(
+                    BorderStroke(
+                        1.dp,
+                        if (collidesWithBuiltIn) OryonColors.ErrorRed else OryonColors.BorderSubtle,
+                    ),
+                    RoundedCornerShape(16.dp),
+                )
+                .padding(horizontal = 14.dp, vertical = 12.dp),
+        ) {
+            BasicTextField(
+                value = slashName,
+                onValueChange = { slashName = it },
+                singleLine = true,
+                textStyle = TextStyle(
+                    color = accentColor,
+                    fontSize = 14.sp,
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.SemiBold,
+                ),
+                cursorBrush = SolidColor(accentColor),
+                modifier = Modifier.fillMaxWidth(),
+            )
+        }
+        if (collidesWithBuiltIn) {
+            Spacer(modifier = Modifier.height(4.dp))
+            Text(
+                text = "$normalizedPreview is reserved by a built-in command; pick a unique name.",
+                color = OryonColors.ErrorRed,
+                fontSize = 11.sp,
+            )
+        }
+
+        Spacer(modifier = Modifier.height(12.dp))
+        Text(
+            text = "TITLE",
+            color = OryonColors.Secondary,
+            fontSize = 9.5.sp,
+            fontWeight = FontWeight.Medium,
+            letterSpacing = 1.2.sp,
+        )
+        Spacer(modifier = Modifier.height(6.dp))
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(16.dp))
+                .background(OryonColors.Card)
+                .border(BorderStroke(1.dp, OryonColors.BorderSubtle), RoundedCornerShape(16.dp))
+                .padding(horizontal = 14.dp, vertical = 12.dp),
+        ) {
+            BasicTextField(
+                value = macroTitle,
+                onValueChange = { macroTitle = it },
+                singleLine = true,
+                textStyle = TextStyle(color = OryonColors.Primary, fontSize = 13.5.sp),
+                cursorBrush = SolidColor(accentColor),
+                modifier = Modifier.fillMaxWidth(),
+            )
+        }
+
+        Spacer(modifier = Modifier.height(12.dp))
+        Text(
+            text = "VOICE / TEXT TRIGGER PHRASE",
+            color = OryonColors.Secondary,
+            fontSize = 9.5.sp,
+            fontWeight = FontWeight.Medium,
+            letterSpacing = 1.2.sp,
+        )
+        Spacer(modifier = Modifier.height(6.dp))
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(16.dp))
+                .background(OryonColors.Card)
+                .border(BorderStroke(1.dp, OryonColors.BorderSubtle), RoundedCornerShape(16.dp))
+                .padding(horizontal = 14.dp, vertical = 12.dp),
+        ) {
+            BasicTextField(
+                value = triggerPhrase,
+                onValueChange = { triggerPhrase = it },
+                singleLine = true,
+                textStyle = TextStyle(color = OryonColors.Primary, fontSize = 13.5.sp),
+                cursorBrush = SolidColor(accentColor),
+                modifier = Modifier.fillMaxWidth(),
+            )
+        }
+
+        Spacer(modifier = Modifier.height(14.dp))
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(18.dp))
+                .background(OryonColors.Card)
+                .border(BorderStroke(1.dp, OryonColors.BorderSubtle), RoundedCornerShape(18.dp))
+                .padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Text(
+                text = "COMPILED ACTION GRAPH",
+                color = OryonColors.Secondary,
+                fontSize = 9.5.sp,
+                fontWeight = FontWeight.Medium,
+                letterSpacing = 1.2.sp,
+            )
+            steps.forEachIndexed { idx, step ->
+                val argText = step.args.entries.joinToString(", ") { "${it.key}=${it.value}" }
+                Text(
+                    text = "${idx + 1}. ${step.toolName}${if (argText.isNotEmpty()) " ($argText)" else ""}",
+                    color = OryonColors.Primary,
+                    fontSize = 12.sp,
+                    fontFamily = FontFamily.Monospace,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            if (hasExternalSteps) {
+                Text(
+                    text = "Includes external UI/app steps: always prompts ConfirmPhoneAction on run.",
+                    color = Color(0xFFFFB74D),
+                    fontSize = 11.sp,
+                )
+            }
+        }
+
+        Spacer(modifier = Modifier.height(16.dp))
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            OryonSecondaryPillButton(
+                text = "Cancel",
+                onClick = onDismiss,
+                modifier = Modifier.weight(0.42f),
+            )
+            OryonPrimaryPillButton(
+                text = "Save Macro",
+                enabled = !collidesWithBuiltIn && steps.isNotEmpty(),
+                onClick = {
+                    onSave(normalizedPreview, macroTitle.trim(), triggerPhrase.trim())
+                },
+                modifier = Modifier.weight(0.58f),
             )
         }
         Spacer(modifier = Modifier.height(8.dp))
