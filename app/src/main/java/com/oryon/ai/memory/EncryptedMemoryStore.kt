@@ -3,6 +3,9 @@ package com.oryon.ai.memory
 import android.content.Context
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
+import com.oryon.ai.crypto.OryonPqcEnvelopeCipher
+import com.oryon.ai.crypto.OryonPqcVault
+import com.oryon.ai.crypto.VaultLoadResult
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -78,21 +81,49 @@ class EncryptedMemoryStore(
     private val storageFile: File,
     private val cipher: MemoryCipher,
     private val maxEntries: Int = DEFAULT_MAX_ENTRIES,
+    private val pqcCipher: OryonPqcEnvelopeCipher? = null,
 ) {
     private val storeMutex = Mutex()
     private val tempFile: File
         get() = File(storageFile.parentFile ?: File("."), "${storageFile.name}.tmp")
 
-    suspend fun loadEntries(): List<MemoryEntry> = storeMutex.withLock {
+    suspend fun loadEntriesResult(): VaultLoadResult<List<MemoryEntry>> = storeMutex.withLock {
         withContext(Dispatchers.IO) {
-            if (!storageFile.exists()) return@withContext emptyList()
-            val ciphertext = runCatching { storageFile.readBytes() }.getOrNull() ?: return@withContext emptyList()
-            if (ciphertext.isEmpty()) return@withContext emptyList()
-            val rawJson = runCatching {
-                cipher.decrypt(ciphertext).toString(Charsets.UTF_8)
-            }.getOrNull() ?: return@withContext emptyList()
-            parseEntriesJson(rawJson)
+            if (!storageFile.exists()) return@withContext VaultLoadResult.NotFound
+            val raw = try {
+                storageFile.readBytes()
+            } catch (e: Throwable) {
+                return@withContext VaultLoadResult.CorruptOrLocked("Unable to read Second Brain file", e)
+            }
+            if (raw.isEmpty()) return@withContext VaultLoadResult.NotFound
+            val isPqc = OryonPqcEnvelopeCipher.isPqcEnvelope(raw)
+            val decryptedBytes = try {
+                when {
+                    pqcCipher != null && isPqc -> pqcCipher.decrypt(raw, SECOND_BRAIN_DOMAIN)
+                    isPqc -> return@withContext VaultLoadResult.CorruptOrLocked(
+                        "Second Brain vault requires PQC cipher — preserving existing file",
+                    )
+                    else -> cipher.decrypt(raw)
+                }
+            } catch (e: Throwable) {
+                return@withContext VaultLoadResult.CorruptOrLocked(
+                    "Second Brain vault locked or corrupted — preserving existing file",
+                    e,
+                )
+            }
+            val migrated = pqcCipher != null && !isPqc
+            return@withContext try {
+                val parsed = parseEntriesJsonStrict(decryptedBytes.toString(Charsets.UTF_8))
+                VaultLoadResult.Success(parsed, migratedFromLegacy = migrated)
+            } catch (e: Throwable) {
+                VaultLoadResult.CorruptOrLocked("Corrupt Second Brain JSON payload", e)
+            }
         }
+    }
+
+    suspend fun loadEntries(): List<MemoryEntry> = when (val res = loadEntriesResult()) {
+        is VaultLoadResult.Success -> res.value
+        VaultLoadResult.NotFound, is VaultLoadResult.CorruptOrLocked -> emptyList()
     }
 
     suspend fun saveEntries(entries: List<MemoryEntry>) {
@@ -106,7 +137,12 @@ class EncryptedMemoryStore(
                 }
                 storageFile.parentFile?.mkdirs()
                 val plaintext = serializeEntriesJson(entries, maxEntries).toByteArray(Charsets.UTF_8)
-                val encrypted = cipher.encrypt(plaintext)
+                val encrypted = try {
+                    pqcCipher?.encrypt(plaintext, SECOND_BRAIN_DOMAIN) ?: cipher.encrypt(plaintext)
+                } catch (_: Throwable) {
+                    // Keep prior encrypted store intact if encryption fails (e.g., Keystore locked).
+                    return@withContext
+                }
                 try {
                     FileOutputStream(tmp).use { fos ->
                         fos.write(encrypted)
@@ -155,10 +191,15 @@ class EncryptedMemoryStore(
     companion object {
         const val DEFAULT_FILE_NAME = "oryon_second_brain.enc"
         const val DEFAULT_MAX_ENTRIES = 500
+        const val SECOND_BRAIN_DOMAIN = "oryon:second_brain:v1"
 
-        fun forContext(context: Context): EncryptedMemoryStore = EncryptedMemoryStore(
+        fun forContext(
+            context: Context,
+            pqcCipher: OryonPqcEnvelopeCipher? = OryonPqcVault.getCipher(context),
+        ): EncryptedMemoryStore = EncryptedMemoryStore(
             storageFile = File(context.applicationContext.filesDir, DEFAULT_FILE_NAME),
             cipher = AndroidKeystoreMemoryCipher(),
+            pqcCipher = pqcCipher,
         )
 
         internal fun serializeEntriesJson(entries: List<MemoryEntry>, limit: Int = DEFAULT_MAX_ENTRIES): String {
@@ -170,15 +211,18 @@ class EncryptedMemoryStore(
             return arr.toString()
         }
 
-        internal fun parseEntriesJson(raw: String): List<MemoryEntry> {
+        internal fun parseEntriesJsonStrict(raw: String): List<MemoryEntry> {
             if (raw.isBlank()) return emptyList()
-            val arr = runCatching { JSONArray(raw) }.getOrNull() ?: return emptyList()
+            val arr = JSONArray(raw)
             return buildList(arr.length()) {
                 for (i in 0 until arr.length()) {
-                    val obj = runCatching { arr.optJSONObject(i) }.getOrNull() ?: continue
-                    runCatching { MemoryEntry.fromJson(obj) }.getOrNull()?.let { add(it) }
+                    val obj = arr.optJSONObject(i) ?: continue
+                    MemoryEntry.fromJson(obj)?.let { add(it) }
                 }
             }.sortedByDescending { it.timestampMs }
         }
+
+        internal fun parseEntriesJson(raw: String): List<MemoryEntry> =
+            runCatching { parseEntriesJsonStrict(raw) }.getOrDefault(emptyList())
     }
 }

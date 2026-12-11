@@ -35,6 +35,9 @@ class MemoryPrivacyFilterTest {
         val sensitiveNotes = listOf(
             "Your OTP is 482910 for login",
             "Use verification code 918273 within 5 mins",
+            "482910 is your login code",
+            "G-482910",
+            "A/c XX1234 debited Rs 5000",
             "Do not share your UPI PIN 4455",
             "Enter CVV 841 on checkout",
             "My router password is secret_123",
@@ -44,6 +47,7 @@ class MemoryPrivacyFilterTest {
         )
         sensitiveNotes.forEach { note ->
             assertTrue("Expected sensitive rejection for: $note", MemoryPrivacyFilter.isContentSensitive(note))
+            assertTrue("Expected shouldReject=true for: $note", MemoryPrivacyFilter.shouldReject(note, "com.whatsapp"))
             assertFalse(MemoryPrivacyFilter.shouldAllowIndexing(note, "com.whatsapp"))
             assertNotNull(MemoryPrivacyFilter.rejectionReason(note, "com.whatsapp"))
         }
@@ -54,6 +58,7 @@ class MemoryPrivacyFilterTest {
         val allowed = listOf(
             "Flight AI-502 to Bengaluru departs at 14:30 Terminal 2" to "com.google.android.gm",
             "Amazon parcel will arrive tomorrow between 2pm and 5pm" to "in.amazon.mShop.android.shopping",
+            "Buy milk at 6pm" to null,
             "Safety pin box is inside the top blue drawer" to null,
             "Kal subah 8 baje dentist appointment hai" to "com.whatsapp",
             "कल दोपहर 3 बजे मीटिंग है" to "com.google.android.calendar",

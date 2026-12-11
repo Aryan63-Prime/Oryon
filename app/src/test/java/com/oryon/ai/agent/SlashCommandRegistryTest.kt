@@ -75,7 +75,10 @@ class SlashCommandRegistryTest {
         assertEquals("open_app", openApp.directTool?.toolName)
         assertEquals("YouTube Music", openApp.directTool?.args?.get("app_name"))
         assertEquals(0.98f, openApp.confidence)
-        assertTrue(openApp.canAutoExecute())
+        assertEquals(ActionRiskLevel.EXTERNAL_CONFIRM, openApp.riskLevel)
+        assertFalse(openApp.canAutoExecute())
+        val openSpec = SlashCommandRegistry.commands.first { it.command == "/open" }
+        assertEquals(ActionRiskLevel.EXTERNAL_CONFIRM, openSpec.riskLevel)
         assertNull(SlashCommandRegistry.parse("/open   ", UserLanguage.ENGLISH, now))
 
         val sms = SlashCommandRegistry.parse("/sms Mom Running 10m late", UserLanguage.ENGLISH, now)!!

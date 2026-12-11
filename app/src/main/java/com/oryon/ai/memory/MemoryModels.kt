@@ -72,5 +72,6 @@ sealed interface RememberOutcome {
     data class Saved(val entry: MemoryEntry) : RememberOutcome
     data class UpdatedDuplicate(val entry: MemoryEntry) : RememberOutcome
     data class RejectedPrivacy(val reason: String) : RememberOutcome
+    data class Rejected(val reason: String) : RememberOutcome
     data object EmptyOrTooShort : RememberOutcome
 }

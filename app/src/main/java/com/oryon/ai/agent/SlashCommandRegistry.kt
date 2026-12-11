@@ -49,8 +49,8 @@ object SlashCommandRegistry {
             command = "/open",
             aliases = emptyList(),
             usage = "/open <app name>",
-            description = "Launch an installed app by name",
-            riskLevel = ActionRiskLevel.SAFE_REVERSIBLE,
+            description = "Launch an installed app by name (requires confirmation)",
+            riskLevel = ActionRiskLevel.EXTERNAL_CONFIRM,
         ),
         SlashCommandSpec(
             command = "/sms",
@@ -243,13 +243,13 @@ object SlashCommandRegistry {
                 if (appName.isEmpty()) return null
                 DecisionRouteResult(
                     intent = RouteIntent.DIRECT_TOOL,
-                    riskLevel = ActionRiskLevel.SAFE_REVERSIBLE,
+                    riskLevel = ActionRiskLevel.EXTERNAL_CONFIRM,
                     confidence = 0.98f,
                     language = language,
                     tier = RouterTier.SLASH_COMMAND,
                     latencyMs = elapsedMs,
                     directTool = ToolDispatchSpec("open_app", mapOf("app_name" to appName)),
-                    rationale = "Exact slash command",
+                    rationale = "External app launch requires user confirmation",
                 )
             }
             "/sms" -> {

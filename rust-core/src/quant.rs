@@ -189,64 +189,48 @@ impl WeightMatrix {
                     out.fill(0.0);
                     return;
                 }
-                if use_threads == 1 {
-                    for r in 0..rows {
-                        out[r] = dot_f32(&data[r * cols..(r + 1) * cols], x);
-                    }
-                } else {
-                    let chunk = (rows + use_threads - 1) / use_threads;
-                    thread::scope(|s| {
-                        for (t, out_chunk) in out.chunks_mut(chunk).enumerate() {
-                            let r_start = t * chunk;
-                            s.spawn(move || {
-                                for (i, o) in out_chunk.iter_mut().enumerate() {
-                                    let r = r_start + i;
-                                    *o = dot_f32(&data[r * cols..(r + 1) * cols], x);
-                                }
-                            });
-                        }
-                    });
-                }
+                parallel_rows(out, use_threads, |r| dot_f32(&data[r * cols..(r + 1) * cols], x));
             }
             Self::Q4_K { blocks, .. } => {
                 if cols % QK_K != 0 || blocks.len() < rows.saturating_mul((cols / QK_K) * BLOCK_Q4_K) {
                     out.fill(0.0);
                     return;
                 }
-                let mut row_buf = vec![0.0f32; cols];
-                for r in 0..rows {
-                    dequant_q4_k_row(cols, r, blocks, &mut row_buf);
-                    out[r] = dot_f32(&row_buf, x);
-                }
+                parallel_rows_with_scratch(out, use_threads, cols, |r, row_buf| {
+                    dequant_q4_k_row(cols, r, blocks, row_buf);
+                    dot_f32(row_buf, x)
+                });
             }
             Self::Q6_K { blocks, .. } => {
                 if cols % QK_K != 0 || blocks.len() < rows.saturating_mul((cols / QK_K) * BLOCK_Q6_K) {
                     out.fill(0.0);
                     return;
                 }
-                let mut row_buf = vec![0.0f32; cols];
-                for r in 0..rows {
-                    dequant_q6_k_row(cols, r, blocks, &mut row_buf);
-                    out[r] = dot_f32(&row_buf, x);
-                }
+                parallel_rows_with_scratch(out, use_threads, cols, |r, row_buf| {
+                    dequant_q6_k_row(cols, r, blocks, row_buf);
+                    dot_f32(row_buf, x)
+                });
             }
             Self::F32Mmap { mmap, offset, .. } => {
                 let Some(row_bytes) = cols.checked_mul(4) else { out.fill(0.0); return; };
-                for r in 0..rows {
-                    let Some(bytes) = r.checked_mul(row_bytes)
-                        .and_then(|d| offset.checked_add(d))
-                        .and_then(|s| s.checked_add(row_bytes).and_then(|e| mmap.get(s..e)))
-                    else {
-                        out.fill(0.0);
-                        return;
-                    };
+                let Some(end) = rows.checked_mul(row_bytes).and_then(|tot| offset.checked_add(tot)) else {
+                    out.fill(0.0);
+                    return;
+                };
+                if end > mmap.len() {
+                    out.fill(0.0);
+                    return;
+                }
+                parallel_rows(out, use_threads, |r| {
+                    let s = offset + r * row_bytes;
+                    let bytes = &mmap[s..s + row_bytes];
                     let mut sum = 0.0f32;
                     for i in 0..cols {
                         let w = f32::from_le_bytes(bytes[i * 4..i * 4 + 4].try_into().unwrap());
                         sum += w * x[i];
                     }
-                    out[r] = sum;
-                }
+                    sum
+                });
             }
             Self::Q4KMmap { mmap, offset, .. } => {
                 if cols % QK_K != 0 {
@@ -254,18 +238,20 @@ impl WeightMatrix {
                     return;
                 }
                 let row_bytes = (cols / QK_K) * BLOCK_Q4_K;
-                let mut row_buf = vec![0.0f32; cols];
-                for r in 0..rows {
-                    let Some(slice) = r.checked_mul(row_bytes)
-                        .and_then(|d| offset.checked_add(d))
-                        .and_then(|s| s.checked_add(row_bytes).and_then(|e| mmap.get(s..e)))
-                    else {
-                        out.fill(0.0);
-                        return;
-                    };
-                    dequant_q4_k_row(cols, 0, slice, &mut row_buf);
-                    out[r] = dot_f32(&row_buf, x);
+                let Some(end) = rows.checked_mul(row_bytes).and_then(|tot| offset.checked_add(tot)) else {
+                    out.fill(0.0);
+                    return;
+                };
+                if end > mmap.len() {
+                    out.fill(0.0);
+                    return;
                 }
+                parallel_rows_with_scratch(out, use_threads, cols, |r, row_buf| {
+                    let s = offset + r * row_bytes;
+                    let slice = &mmap[s..s + row_bytes];
+                    dequant_q4_k_row(cols, 0, slice, row_buf);
+                    dot_f32(row_buf, x)
+                });
             }
             Self::Q6KMmap { mmap, offset, .. } => {
                 if cols % QK_K != 0 {
@@ -273,18 +259,20 @@ impl WeightMatrix {
                     return;
                 }
                 let row_bytes = (cols / QK_K) * BLOCK_Q6_K;
-                let mut row_buf = vec![0.0f32; cols];
-                for r in 0..rows {
-                    let Some(slice) = r.checked_mul(row_bytes)
-                        .and_then(|d| offset.checked_add(d))
-                        .and_then(|s| s.checked_add(row_bytes).and_then(|e| mmap.get(s..e)))
-                    else {
-                        out.fill(0.0);
-                        return;
-                    };
-                    dequant_q6_k_row(cols, 0, slice, &mut row_buf);
-                    out[r] = dot_f32(&row_buf, x);
+                let Some(end) = rows.checked_mul(row_bytes).and_then(|tot| offset.checked_add(tot)) else {
+                    out.fill(0.0);
+                    return;
+                };
+                if end > mmap.len() {
+                    out.fill(0.0);
+                    return;
                 }
+                parallel_rows_with_scratch(out, use_threads, cols, |r, row_buf| {
+                    let s = offset + r * row_bytes;
+                    let slice = &mmap[s..s + row_bytes];
+                    dequant_q6_k_row(cols, 0, slice, row_buf);
+                    dot_f32(row_buf, x)
+                });
             }
             Self::Q8_0 { scales, quants, .. } => {
                 if cols % BLOCK_SIZE != 0 {
@@ -802,4 +790,115 @@ mod k_quant_tests {
         matrix.dequantize_row(0, &mut out);
         assert!(out.iter().all(|&v| v == 0.0));
     }
+
+    #[test]
+    fn parallel_q4_k_and_q6_k_matvec_matches_single_thread_parity() {
+        let rows = 300usize;
+        let cols = 256usize;
+        let x: Vec<f32> = (0..cols).map(|i| ((i % 19) as f32 - 9.0) * 0.05).collect();
+
+        // Populate deterministic pseudo-random Q4_K blocks across all 300 rows (> PARALLEL_ROW_THRESHOLD).
+        let mut q4k_blocks = vec![0u8; rows * BLOCK_Q4_K];
+        for r in 0..rows {
+            let blk = &mut q4k_blocks[r * BLOCK_Q4_K..(r + 1) * BLOCK_Q4_K];
+            blk[0..2].copy_from_slice(&f32_to_f16_ieee(0.5 + (r % 5) as f32 * 0.1).to_le_bytes());
+            blk[2..4].copy_from_slice(&f32_to_f16_ieee(0.25).to_le_bytes());
+            for j in 4..16 {
+                blk[j] = ((r * 7 + j * 13) & 0xFF) as u8;
+            }
+            for j in 16..BLOCK_Q4_K {
+                blk[j] = ((r * 11 + j * 3) & 0xFF) as u8;
+            }
+        }
+        let m4 = WeightMatrix::Q4_K { rows, cols, blocks: q4k_blocks };
+        let mut out_q4k_1t = vec![0.0f32; rows];
+        let mut out_q4k_4t = vec![0.0f32; rows];
+        m4.matvec(&x, &mut out_q4k_1t, 1);
+        m4.matvec(&x, &mut out_q4k_4t, 4);
+        for r in 0..rows {
+            assert!(
+                (out_q4k_1t[r] - out_q4k_4t[r]).abs() < 1e-5,
+                "Q4_K parity mismatch at row {r}: 1t={} vs 4t={}",
+                out_q4k_1t[r],
+                out_q4k_4t[r]
+            );
+        }
+
+        // Same multi-thread parity verification for Q6_K.
+        let mut q6k_blocks = vec![0u8; rows * BLOCK_Q6_K];
+        for r in 0..rows {
+            let blk = &mut q6k_blocks[r * BLOCK_Q6_K..(r + 1) * BLOCK_Q6_K];
+            for j in 0..208 {
+                blk[j] = ((r * 13 + j * 5) & 0xFF) as u8;
+            }
+            blk[208..210].copy_from_slice(&f32_to_f16_ieee(0.75 + (r % 3) as f32 * 0.25).to_le_bytes());
+        }
+        let m6 = WeightMatrix::Q6_K { rows, cols, blocks: q6k_blocks };
+        let mut out_q6k_1t = vec![0.0f32; rows];
+        let mut out_q6k_4t = vec![0.0f32; rows];
+        m6.matvec(&x, &mut out_q6k_1t, 1);
+        m6.matvec(&x, &mut out_q6k_4t, 4);
+        for r in 0..rows {
+            assert!(
+                (out_q6k_1t[r] - out_q6k_4t[r]).abs() < 1e-5,
+                "Q6_K parity mismatch at row {r}: 1t={} vs 4t={}",
+                out_q6k_1t[r],
+                out_q6k_4t[r]
+            );
+        }
+    }
+}
+
+fn parallel_rows<F>(out: &mut [f32], use_threads: usize, row_fn: F)
+where
+    F: Fn(usize) -> f32 + Sync,
+{
+    let n = out.len();
+    if use_threads <= 1 || n < 64 {
+        for (r, slot) in out.iter_mut().enumerate() {
+            *slot = row_fn(r);
+        }
+        return;
+    }
+    let threads = use_threads.min(n);
+    let chunk = (n + threads - 1) / threads;
+    thread::scope(|s| {
+        for (t, slice) in out.chunks_mut(chunk).enumerate() {
+            let row_start = t * chunk;
+            let row_fn_ref = &row_fn;
+            s.spawn(move || {
+                for (i, slot) in slice.iter_mut().enumerate() {
+                    *slot = row_fn_ref(row_start + i);
+                }
+            });
+        }
+    });
+}
+
+fn parallel_rows_with_scratch<F>(out: &mut [f32], use_threads: usize, cols: usize, row_fn: F)
+where
+    F: Fn(usize, &mut [f32]) -> f32 + Sync,
+{
+    let n = out.len();
+    if use_threads <= 1 || n < 64 {
+        let mut scratch = vec![0.0f32; cols];
+        for (r, slot) in out.iter_mut().enumerate() {
+            *slot = row_fn(r, &mut scratch);
+        }
+        return;
+    }
+    let threads = use_threads.min(n);
+    let chunk = (n + threads - 1) / threads;
+    thread::scope(|s| {
+        for (t, slice) in out.chunks_mut(chunk).enumerate() {
+            let row_start = t * chunk;
+            let row_fn_ref = &row_fn;
+            s.spawn(move || {
+                let mut scratch = vec![0.0f32; cols];
+                for (i, slot) in slice.iter_mut().enumerate() {
+                    *slot = row_fn_ref(row_start + i, &mut scratch);
+                }
+            });
+        }
+    });
 }

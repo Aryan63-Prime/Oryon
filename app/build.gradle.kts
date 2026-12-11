@@ -38,6 +38,10 @@ android {
     }
 
     packaging {
+        resources {
+            excludes += "/META-INF/{AL2.0,LGPL2.1}"
+            excludes += "META-INF/versions/9/OSGI-INF/MANIFEST.MF"
+        }
         jniLibs {
             useLegacyPackaging = true
             excludes += listOf(
@@ -69,6 +73,7 @@ dependencies {
     implementation("com.google.ai.edge.litertlm:litertlm-android:0.18.1")
     implementation("com.google.ai.edge.litert:litert-npu-runtime-qualcomm:2.3.0")
     implementation("com.qualcomm.qti:qnn-runtime:2.51.0")
+    implementation("org.bouncycastle:bcprov-jdk18on:1.87")
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.json:json:20240303")
 }

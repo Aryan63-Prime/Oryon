@@ -1,9 +1,11 @@
 package com.oryon.ai
 
 import android.Manifest
+import android.app.Activity
 import android.app.ActivityManager
 import android.content.ComponentCallbacks2
 import android.content.Context
+import android.content.ContextWrapper
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.Configuration
@@ -66,11 +68,9 @@ import com.oryon.ai.agent.ActionRiskLevel
 import com.oryon.ai.agent.AgentExecutionListener
 import com.oryon.ai.agent.AgentStepState
 import com.oryon.ai.agent.AgentStepUpdate
-import com.oryon.ai.agent.CalibratedEmbeddingDecisionScorer
 import com.oryon.ai.agent.CompiledWorkflow
 import com.oryon.ai.agent.DecisionRouteResult
 import com.oryon.ai.agent.LanguageMirrorDetector
-import com.oryon.ai.agent.NeuralOsRouter
 import com.oryon.ai.agent.OryonAccessibilityService
 import com.oryon.ai.agent.OryonPhoneTools
 import com.oryon.ai.agent.PendingPhoneAction
@@ -84,16 +84,16 @@ import com.oryon.ai.agent.UntrustedObservationSanitizer
 import com.oryon.ai.agent.UserLanguage
 import com.oryon.ai.agent.VerifiedChangeRecord
 import com.oryon.ai.agent.WorkflowExecutor
-import com.oryon.ai.agent.WorkflowStore
 import com.oryon.ai.memory.ExternalEmbedderConfig
 import com.oryon.ai.memory.MemorySource
 import com.oryon.ai.memory.RememberOutcome
 import com.oryon.ai.memory.SecondBrainRepository
 import com.oryon.ai.memory.SecondBrainRuntime
 import com.oryon.ai.memory.SwappableEmbeddingProvider
+import com.oryon.ai.runtime.OryonRuntimeController
 import com.oryon.ai.runtime.PredictivePrefillController
 import com.oryon.ai.runtime.SiliconThermalTier
-import com.oryon.ai.runtime.ThermalSiliconConductor
+import com.oryon.ai.runtime.TriSiliconSnapshot
 import com.oryon.ai.runtime.TriSiliconTelemetry
 import com.oryon.ai.server.LocalEdgeServer
 import com.oryon.ai.ui.components.AttachmentKind
@@ -246,16 +246,14 @@ fun OryonApp(
     val scope = rememberCoroutineScope()
     val listState = rememberLazyListState()
 
-    val npuEngine = remember(context) { NpuLiteRtEngine(context.applicationContext) }
-    val thermalConductor = remember(context) { ThermalSiliconConductor(context.applicationContext) }
-    val secondBrainEmbedder = remember(context) { SecondBrainRuntime.getEmbedder(context.applicationContext) }
-    val secondBrainRepository = remember(context) { SecondBrainRuntime.getRepository(context.applicationContext) }
-    val neuralOsRouter = remember(secondBrainEmbedder) {
-        NeuralOsRouter(
-            neuralScorer = CalibratedEmbeddingDecisionScorer(secondBrainEmbedder),
-        )
-    }
-    val audioRecorder = remember(context) { LocalAudioRecorder(context.applicationContext) }
+    val controller = remember(context) { OryonRuntimeController(context.applicationContext, scope) }
+    val npuEngine = controller.npuEngine
+    val thermalConductor = controller.thermalConductor
+    val secondBrainEmbedder = controller.secondBrainEmbedder
+    val secondBrainRepository = controller.secondBrain
+    val neuralOsRouter = controller.neuralOsRouter
+    val audioRecorder = controller.audioRecorder
+    val localEdgeServer = controller.localEdgeServer
     val runtimeMutex = remember { Mutex() }
     val sessionSaveMutex = remember { Mutex() }
     val sessionSaveSeq = remember { AtomicLong(0L) }
@@ -347,6 +345,8 @@ fun OryonApp(
     var edgeServerRunning by remember { mutableStateOf(false) }
     var edgeServerPort by remember { mutableIntStateOf(LocalEdgeServer.DEFAULT_PORT) }
     var edgeAllowLan by remember { mutableStateOf(false) }
+    var edgeRequirePqcOnLan by remember(controller) { mutableStateOf(controller.requirePqcOnLanEnabled) }
+    var telemetrySnapshot by remember { mutableStateOf<TriSiliconSnapshot?>(null) }
     var deviceTelemetry by remember { mutableStateOf(queryDeviceTelemetry(context)) }
 
     val accentColor = remember(selectedBackend, loadErrorMessage, thermalThrottled) {
@@ -453,92 +453,77 @@ fun OryonApp(
         ActiveRuntime.NONE -> "Local runtime"
     }
 
-    val localEdgeServer = remember(context, scope, thermalConductor, secondBrainRepository) {
-        LocalEdgeServer(
-            scope = scope,
-            activeModelProvider = {
-                loadedModelFileName to currentAcceleratorDisplayName()
-            },
-            completeChat = { prompt, maxTokens ->
-                val budget = thermalConductor.currentBudget()
-                if (!budget.allowHeavyLlmTurn) {
-                    throw IllegalStateException("Thermal Guard active: generative inference paused")
-                }
-                val cappedOut = minOf(maxTokens, budget.maxOutputTokensCap).coerceIn(16, 2048)
-                runtimeMutex.withLock {
-                    when {
-                        activeRuntime == ActiveRuntime.LITERT_NPU && npuEngine.isLoaded -> {
-                            val lang = LanguageMirrorDetector.detect(prompt)
-                            val headlessCfg = currentInferenceConfig(
-                                turnLanguageDirective = LanguageMirrorDetector.systemPromptDirective(lang),
-                                forceToolsEnabled = false,
-                            ).copy(maxOutputTokens = cappedOut)
-                            val sb = StringBuilder()
-                            val res = npuEngine.generate(
-                                prompt = prompt,
-                                recentHistory = emptyList(),
-                                forceHistoryResync = true,
-                                inferenceConfig = headlessCfg,
-                                onToken = { tok -> sb.append(tok) },
-                            )
-                            runCatching { npuEngine.markNeedsHistoryResync() }
-                            if (res.errorMessage != null) {
-                                throw IllegalStateException(res.errorMessage)
-                            }
-                            PromptReActAgent.stripBalancedToolMarkup(
-                                sb.toString().ifBlank { res.rawText },
-                                isAgentTurn = false,
-                            )
+    var edgeBearerToken by remember(controller) { mutableStateOf(localEdgeServer.bearerToken) }
+
+    LaunchedEffect(controller) {
+        controller.activeModelDelegate = {
+            loadedModelFileName to currentAcceleratorDisplayName()
+        }
+        controller.completeChatDelegate = { prompt, maxTokens ->
+            val budget = thermalConductor.currentBudget()
+            if (!budget.allowHeavyLlmTurn) {
+                throw IllegalStateException("Thermal Guard active: generative inference paused")
+            }
+            val cappedOut = minOf(maxTokens, budget.maxOutputTokensCap).coerceIn(16, 2048)
+            runtimeMutex.withLock {
+                when {
+                    activeRuntime == ActiveRuntime.LITERT_NPU && npuEngine.isLoaded -> {
+                        val lang = LanguageMirrorDetector.detect(prompt)
+                        val headlessCfg = currentInferenceConfig(
+                            turnLanguageDirective = LanguageMirrorDetector.systemPromptDirective(lang),
+                            forceToolsEnabled = false,
+                        ).copy(maxOutputTokens = cappedOut)
+                        val sb = StringBuilder()
+                        val res = npuEngine.generate(
+                            prompt = prompt,
+                            recentHistory = emptyList(),
+                            forceHistoryResync = true,
+                            inferenceConfig = headlessCfg,
+                            onToken = { tok -> sb.append(tok) },
+                        )
+                        runCatching { npuEngine.markNeedsHistoryResync() }
+                        if (res.errorMessage != null) {
+                            throw IllegalStateException(res.errorMessage)
                         }
-                        activeRuntime == ActiveRuntime.RUST_JNI && engineHandle != 0L -> {
-                            val handle = engineHandle
-                            val formatted = formatRustPrompt(
-                                isGguf = isGgufModel,
-                                systemPrompt = PromptReActAgent.combineChatPrompt(
-                                    systemPrompt,
-                                    LanguageMirrorDetector.systemPromptDirective(LanguageMirrorDetector.detect(prompt)),
-                                ),
-                                recentHistory = emptyList(),
-                                currentPrompt = prompt,
-                                partialAssistantPrefix = "",
-                                maxContextTokens = lastLoadedSpec?.maxCtx ?: if (isGgufModel) 2048 else 256,
-                            )
-                            val buf = StringBuilder()
-                            OryonEngine.nativeGenerate(
-                                handle = handle,
-                                prompt = formatted,
-                                maxTokens = cappedOut,
-                                threads = threads,
-                                temperature = temperature,
-                                minP = 0.05f,
-                                callback = object : TokenCallback {
-                                    override fun onToken(token: String) {
-                                        buf.append(token)
-                                    }
-                                },
-                            )
-                            buf.toString().removeSuffix("\n\nQ:").removeSuffix("<|im_end|>").trim()
-                        }
-                        else -> throw IllegalStateException("No local model loaded in Oryon")
+                        PromptReActAgent.stripBalancedToolMarkup(
+                            sb.toString().ifBlank { res.rawText },
+                            isAgentTurn = false,
+                        )
                     }
+                    activeRuntime == ActiveRuntime.RUST_JNI && engineHandle != 0L -> {
+                        val handle = engineHandle
+                        val formatted = formatRustPrompt(
+                            isGguf = isGgufModel,
+                            systemPrompt = PromptReActAgent.combineChatPrompt(
+                                systemPrompt,
+                                LanguageMirrorDetector.systemPromptDirective(LanguageMirrorDetector.detect(prompt)),
+                            ),
+                            recentHistory = emptyList(),
+                            currentPrompt = prompt,
+                            partialAssistantPrefix = "",
+                            maxContextTokens = lastLoadedSpec?.maxCtx ?: if (isGgufModel) 2048 else 256,
+                        )
+                        val buf = StringBuilder()
+                        OryonEngine.nativeGenerate(
+                            handle = handle,
+                            prompt = formatted,
+                            maxTokens = cappedOut,
+                            threads = threads,
+                            temperature = temperature,
+                            minP = 0.05f,
+                            callback = object : TokenCallback {
+                                override fun onToken(token: String) {
+                                    buf.append(token)
+                                }
+                            },
+                        )
+                        buf.toString().removeSuffix("\n\nQ:").removeSuffix("<|im_end|>").trim()
+                    }
+                    else -> throw IllegalStateException("No local model loaded in Oryon")
                 }
-            },
-            readDeviceStatus = {
-                org.json.JSONObject(npuEngine.phoneTools.get_device_status()).toString()
-            },
-            recallSecondBrain = { query, topK ->
-                secondBrainRepository.buildSafeRagContext(
-                    query = query,
-                    topK = topK,
-                    minScore = 0.25f,
-                ) ?: "[]"
-            },
-            isThermalCritical = {
-                !thermalConductor.currentBudget().allowHeavyLlmTurn
-            },
-        )
+            }
+        }
     }
-    var edgeBearerToken by remember(localEdgeServer) { mutableStateOf(localEdgeServer.bearerToken) }
 
     fun persistSessionsOrdered(snapshot: List<ChatSession>) {
         val seq = sessionSaveSeq.incrementAndGet()
@@ -546,7 +531,7 @@ fun OryonApp(
             sessionSaveMutex.withLock {
                 if (seq >= lastPersistedSeq.get()) {
                     lastPersistedSeq.set(seq)
-                    ChatSessionStore.save(context, snapshot)
+                    controller.chatSessionStore.save(context, snapshot, controller.pqcFileStore)
                 }
             }
         }
@@ -1079,10 +1064,20 @@ fun OryonApp(
         }
     }
 
-    // Latest-state refs for system listeners registered once in DisposableEffect
+    // Latest-state refs for system listeners registered once in DisposableEffect & telemetry ticker
     val latestIsGenerating by rememberUpdatedState(isGenerating)
     val latestIsLoading by rememberUpdatedState(isLoadingModel)
     val latestModelReady by rememberUpdatedState(modelReady)
+    val latestEdgeServerRunning by rememberUpdatedState(edgeServerRunning)
+    val latestAccelLabel by rememberUpdatedState(currentAcceleratorDisplayName())
+    val latestLoadedModelTitle by rememberUpdatedState(loadedModelTitle)
+    val latestDecodeTps by rememberUpdatedState(lastDecodeTokPerSec)
+    val latestTtftMs by rememberUpdatedState(lastTtftMs)
+    val latestPrefillTps by rememberUpdatedState(lastPrefillTokPerSec)
+    val latestWorkflowCount by rememberUpdatedState(savedWorkflows.size)
+    val latestMemoryCount by rememberUpdatedState(memoryCount)
+    val latestEdgePort by rememberUpdatedState(edgeServerPort)
+    val latestEdgeAllowLan by rememberUpdatedState(edgeAllowLan)
 
     // Register Thermal Listener, ComponentCallbacks2 (onTrimMemory), 5m Idle Unload & idempotent Destroy cleanup
     DisposableEffect(context, lifecycleOwner, powerManager) {
@@ -1142,7 +1137,7 @@ fun OryonApp(
                     idleUnloadJob?.cancel()
                     idleUnloadJob = scope.launch {
                         delay(BACKGROUND_IDLE_UNLOAD_MS)
-                        if (latestModelReady && !latestIsGenerating && !latestIsLoading) {
+                        if (latestModelReady && !latestIsGenerating && !latestIsLoading && !latestEdgeServerRunning) {
                             releaseActiveRuntimeAsync("Model unloaded after 5m background idle")
                         }
                     }
@@ -1226,24 +1221,44 @@ fun OryonApp(
         onConsumeProcessText()
     }
 
-    // Restore persisted grouped ChatSessions + compiled WorkflowStore macros off main thread on launch
-    LaunchedEffect(Unit) {
-        val loadedSessions = withContext(Dispatchers.IO) {
-            ChatSessionStore.load(context)
+    // Restore persisted PQC-sealed ChatSessions, WorkflowStore macros, Bearer token & Second Brain off main thread
+    LaunchedEffect(controller) {
+        val warm = withContext(Dispatchers.IO) {
+            controller.warmupStores()
         }
-        if (sessions.isEmpty() && loadedSessions.isNotEmpty()) {
-            sessions.addAll(loadedSessions)
+        if (sessions.isEmpty() && warm.sessions.isNotEmpty()) {
+            sessions.addAll(warm.sessions)
         }
-        val loadedWorkflows = WorkflowStore.loadAll(context)
-        savedWorkflows = loadedWorkflows
-        SlashCommandRegistry.setCompiledWorkflows(loadedWorkflows)
-        memoryCount = secondBrainRepository.count()
-        val restoredEmbedder = withContext(Dispatchers.IO) {
-            SecondBrainRuntime.restoreSavedEmbedderIfNeeded(context)
-        }
-        if (restoredEmbedder != null) {
-            activeEmbedderLabel = secondBrainEmbedder.activeLabel
-            hasExternalEmbedder = secondBrainEmbedder.isExternalActive
+        savedWorkflows = warm.workflows
+        memoryCount = warm.memoryCount
+        edgeBearerToken = warm.bearerToken
+        activeEmbedderLabel = warm.activeEmbedderLabel
+        hasExternalEmbedder = warm.hasExternalEmbedder
+        edgeRequirePqcOnLan = warm.requirePqcOnLan
+    }
+
+    // Offload TriSiliconTelemetry Binder IPC from Compose body into a lifecycle-aware 2s ticker.
+    LaunchedEffect(lifecycleOwner, controller) {
+        while (isActive) {
+            if (lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
+                telemetrySnapshot = withContext(Dispatchers.Default) {
+                    TriSiliconTelemetry.capture(
+                        context = context,
+                        acceleratorLabel = latestAccelLabel,
+                        modelName = latestLoadedModelTitle,
+                        lastDecodeTokPerSec = latestDecodeTps,
+                        lastTtftMs = latestTtftMs,
+                        lastPrefillTokPerSec = latestPrefillTps,
+                        thermalConductor = thermalConductor,
+                        compiledWorkflowCount = latestWorkflowCount,
+                        secondBrainCount = latestMemoryCount,
+                        edgeServerRunning = latestEdgeServerRunning,
+                        edgeServerPort = latestEdgePort,
+                        edgeAllowLan = latestEdgeAllowLan,
+                    )
+                }
+            }
+            delay(2_000L)
         }
     }
 
@@ -2075,10 +2090,112 @@ fun OryonApp(
                     return@launch
                 }
 
-                val resultJson = npuEngine.phoneTools.executePromptToolCall(
-                    toolName = spec.toolName,
-                    args = argsJson,
-                )
+                val resultJson = if (spec.toolName in setOf("read_active_screen", "capture_annotated_screen") &&
+                    OryonAccessibilityService.isServiceEnabled(context) &&
+                    !OryonAccessibilityService.hasActiveNonSelfTargetWindow()
+                ) {
+                    val cachedCapture = if (spec.toolName == "capture_annotated_screen") {
+                        OryonAccessibilityService.getRecentNonOryonCapture()
+                    } else {
+                        null
+                    }
+                    val cachedSnap = if (spec.toolName == "read_active_screen") {
+                        OryonAccessibilityService.getRecentNonOryonSnapshot()
+                    } else {
+                        null
+                    }
+                    when {
+                        cachedCapture != null -> {
+                            val pkgLabel = cachedCapture.snapshot.packageName.ifBlank { "foreground app" }
+                            synchronized(agentLock) {
+                                liveAgentSteps.add(
+                                    RuntimeStep(
+                                        title = "Reused recent app snapshot",
+                                        detail = "Using most recent captured app snapshot ($pkgLabel)",
+                                        status = StepStatus.COMPLETED,
+                                        isAgentStep = true,
+                                    ),
+                                )
+                            }
+                            val sanitizedSnapshot = UntrustedObservationSanitizer.wrap(
+                                sourceLabel = "screen:$pkgLabel",
+                                rawText = cachedCapture.snapshot.toCompactPromptText(),
+                            )
+                            org.json.JSONObject(
+                                mapOf(
+                                    "status" to "ok",
+                                    "package_name" to pkgLabel,
+                                    "element_count" to cachedCapture.snapshot.nodes.size,
+                                    "redacted_count" to cachedCapture.redactedSensitiveCount,
+                                    "image_path" to cachedCapture.imagePath.orEmpty(),
+                                    "screen_snapshot" to sanitizedSnapshot,
+                                    "used_cached_snapshot" to true,
+                                    "message" to "Using most recent captured app snapshot ($pkgLabel).",
+                                ),
+                            ).toString()
+                        }
+                        cachedSnap != null -> {
+                            val pkgLabel = cachedSnap.packageName.ifBlank { "foreground app" }
+                            synchronized(agentLock) {
+                                liveAgentSteps.add(
+                                    RuntimeStep(
+                                        title = "Reused recent app snapshot",
+                                        detail = "Using most recent captured app snapshot ($pkgLabel)",
+                                        status = StepStatus.COMPLETED,
+                                        isAgentStep = true,
+                                    ),
+                                )
+                            }
+                            val sanitizedSnapshot = UntrustedObservationSanitizer.wrap(
+                                sourceLabel = "screen:$pkgLabel",
+                                rawText = cachedSnap.toCompactPromptText(),
+                            )
+                            org.json.JSONObject(
+                                mapOf(
+                                    "status" to "ok",
+                                    "package_name" to pkgLabel,
+                                    "element_count" to cachedSnap.nodes.size,
+                                    "screen_snapshot" to sanitizedSnapshot,
+                                    "used_cached_snapshot" to true,
+                                    "message" to "Using most recent captured app snapshot ($pkgLabel).",
+                                ),
+                            ).toString()
+                        }
+                        else -> {
+                            val hostActivity = findActivityFromContext(context)
+                            withContext(Dispatchers.Main) {
+                                hostActivity?.moveTaskToBack(true)
+                            }
+                            try {
+                                delay(700L)
+                                npuEngine.phoneTools.executePromptToolCall(
+                                    toolName = spec.toolName,
+                                    args = argsJson,
+                                )
+                            } finally {
+                                withContext(NonCancellable + Dispatchers.Main) {
+                                    val launchedBack = hostActivity?.let { act ->
+                                        runCatching {
+                                            act.startActivity(
+                                                Intent(act, MainActivity::class.java)
+                                                    .addFlags(Intent.FLAG_ACTIVITY_REORDER_TO_FRONT),
+                                            )
+                                            true
+                                        }.getOrDefault(false)
+                                    } ?: false
+                                    if (!launchedBack) {
+                                        OryonAccessibilityService.bringAppToFront(context, MainActivity::class.java)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    npuEngine.phoneTools.executePromptToolCall(
+                        toolName = spec.toolName,
+                        args = argsJson,
+                    )
+                }
                 if (generationEpoch.get() != myGenEpoch || !isActive) return@launch
 
                 val resObj = runCatching { org.json.JSONObject(resultJson) }.getOrNull()
@@ -2355,7 +2472,12 @@ fun OryonApp(
                 if (generationEpoch.get() != myGenEpoch || !isActive) return@launch
 
                 if (outcome.succeeded) {
-                    val refreshed = WorkflowStore.recordExecution(context, workflow.id, outcome.totalLatencyMs)
+                    val refreshed = controller.workflowStore.recordExecution(
+                        context,
+                        workflow.id,
+                        outcome.totalLatencyMs,
+                        controller.pqcFileStore,
+                    )
                     SlashCommandRegistry.setCompiledWorkflows(refreshed)
                     withContext(Dispatchers.Main) { savedWorkflows = refreshed }
                 }
@@ -3816,7 +3938,7 @@ fun OryonApp(
             sessionSaveMutex.withLock {
                 if (seq >= lastPersistedSeq.get()) {
                     lastPersistedSeq.set(seq)
-                    ChatSessionStore.clearAll(context)
+                    controller.chatSessionStore.clearAll(context, controller.pqcFileStore)
                     context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
                         .edit()
                         .remove(KEY_RECEIPTS)
@@ -3968,35 +4090,24 @@ fun OryonApp(
                                     },
                                 )
 
-                                TriSiliconHudPill(
-                                    snapshot = TriSiliconTelemetry.capture(
-                                        context = context,
-                                        acceleratorLabel = currentAcceleratorDisplayName(),
-                                        modelName = loadedModelTitle,
-                                        lastDecodeTokPerSec = lastDecodeTokPerSec,
-                                        lastTtftMs = lastTtftMs,
-                                        lastPrefillTokPerSec = lastPrefillTokPerSec,
-                                        thermalConductor = thermalConductor,
-                                        compiledWorkflowCount = savedWorkflows.size,
-                                        secondBrainCount = memoryCount,
-                                        edgeServerRunning = edgeServerRunning,
-                                        edgeServerPort = edgeServerPort,
-                                        edgeAllowLan = edgeAllowLan,
-                                    ),
-                                    accentColor = accentColor,
-                                    onOpenControls = {
-                                        deviceTelemetry = queryDeviceTelemetry(context)
-                                        powerManager?.currentThermalStatus?.let { thermalStatus = it }
-                                        activeSheet = ActiveModalSheet.SILICON_CONTROLS
-                                    },
-                                    onOpenEdgeSettings = {
-                                        accessibilityEnabled = OryonAccessibilityService.isServiceEnabled(context)
-                                        notificationListenerGranted = SecondBrainRuntime.isNotificationListenerGranted(context)
-                                        scope.launch { memoryCount = secondBrainRepository.count() }
-                                        currentScreen = AppScreen.COMFORT
-                                    },
-                                    modifier = Modifier.padding(top = 4.dp, bottom = 4.dp),
-                                )
+                                telemetrySnapshot?.let { snap ->
+                                    TriSiliconHudPill(
+                                        snapshot = snap,
+                                        accentColor = accentColor,
+                                        onOpenControls = {
+                                            deviceTelemetry = queryDeviceTelemetry(context)
+                                            powerManager?.currentThermalStatus?.let { thermalStatus = it }
+                                            activeSheet = ActiveModalSheet.SILICON_CONTROLS
+                                        },
+                                        onOpenEdgeSettings = {
+                                            accessibilityEnabled = OryonAccessibilityService.isServiceEnabled(context)
+                                            notificationListenerGranted = SecondBrainRuntime.isNotificationListenerGranted(context)
+                                            scope.launch { memoryCount = secondBrainRepository.count() }
+                                            currentScreen = AppScreen.COMFORT
+                                        },
+                                        modifier = Modifier.padding(top = 4.dp, bottom = 4.dp),
+                                    )
+                                }
 
                                 Box(modifier = Modifier.weight(1f)) {
                                     when {
@@ -4148,6 +4259,33 @@ fun OryonApp(
                                         },
                                         attachment = pendingAttachment,
                                         onRemoveAttachment = { pendingAttachment = null },
+                                        onSaveImageToSecondBrain = {
+                                            val img = pendingAttachment
+                                            if (img != null && img.kind == AttachmentKind.IMAGE) {
+                                                val captionInput = inputText.trim()
+                                                    .ifBlank { "Visual capture (${img.fileName})" }
+                                                val summaryText = img.content.trim().take(400)
+                                                scope.launch(Dispatchers.IO) {
+                                                    val outcome = secondBrainRepository.rememberImageNote(
+                                                        caption = captionInput,
+                                                        ocrOrSummary = summaryText,
+                                                        imageUriOrTag = img.fileName,
+                                                    )
+                                                    val updatedMemCount = secondBrainRepository.count()
+                                                    withContext(Dispatchers.Main) {
+                                                        memoryCount = updatedMemCount
+                                                        val toastText = when (outcome) {
+                                                            is RememberOutcome.Saved,
+                                                            is RememberOutcome.UpdatedDuplicate -> "Saved visual note to encrypted Second Brain"
+                                                            is RememberOutcome.RejectedPrivacy -> outcome.reason
+                                                            is RememberOutcome.Rejected -> outcome.reason
+                                                            RememberOutcome.EmptyOrTooShort -> "Add at least 4 characters to save"
+                                                        }
+                                                        Toast.makeText(context, toastText, Toast.LENGTH_SHORT).show()
+                                                    }
+                                                }
+                                            }
+                                        },
                                         onOpenAttachments = { activeSheet = ActiveModalSheet.ADD_TO_CHAT },
                                         onToggleVoiceRecording = ::handleToggleVoiceRecording,
                                         isRecordingVoice = isRecordingVoice,
@@ -4248,6 +4386,7 @@ fun OryonApp(
                                 edgeServerRunning = edgeServerRunning,
                                 edgeServerPort = edgeServerPort,
                                 edgeAllowLan = edgeAllowLan,
+                                edgeRequirePqcOnLan = edgeRequirePqcOnLan,
                                 edgeBearerToken = edgeBearerToken,
                                 accentColor = accentColor,
                                 onToggleReduceMotion = { enabled ->
@@ -4348,8 +4487,19 @@ fun OryonApp(
                                     }
                                 },
                                 onRotateEdgeToken = {
-                                    edgeBearerToken = localEdgeServer.rotateToken()
-                                    Toast.makeText(context, "Rotated Edge Server Bearer token", Toast.LENGTH_SHORT).show()
+                                    scope.launch {
+                                        edgeBearerToken = controller.rotateEdgeBearerToken()
+                                        Toast.makeText(context, "Rotated Edge Server Bearer token", Toast.LENGTH_SHORT).show()
+                                    }
+                                },
+                                onToggleEdgeRequirePqcOnLan = { enabled ->
+                                    edgeRequirePqcOnLan = enabled
+                                    controller.setRequirePqcOnLan(enabled)
+                                    Toast.makeText(
+                                        context,
+                                        if (enabled) "LAN PQC envelope required (HTTP 426 on cleartext)" else "LAN PQC enforcement optional",
+                                        Toast.LENGTH_SHORT,
+                                    ).show()
                                 },
                                 onCopyText = { label, value ->
                                     clipboard.setText(AnnotatedString(value))
@@ -4574,7 +4724,11 @@ fun OryonApp(
                                     )
                                     dismissActiveModalSheet()
                                     scope.launch {
-                                        val updated = WorkflowStore.saveWorkflow(context, compiled)
+                                        val updated = controller.workflowStore.saveWorkflow(
+                                            context,
+                                            compiled,
+                                            controller.pqcFileStore,
+                                        )
                                         savedWorkflows = updated
                                         SlashCommandRegistry.setCompiledWorkflows(updated)
                                         Toast.makeText(
@@ -4918,6 +5072,12 @@ private suspend fun executeSecondBrainDirectCommand(
                 hinglishText = "Privacy safety ke kaaran save nahi kiya: ${outcome.reason}",
                 hindiText = "गोपनीयता सुरक्षा के कारण सहेजा नहीं गया: ${outcome.reason}",
             ) to false
+            is RememberOutcome.Rejected -> LanguageMirrorDetector.formatHardwareConfirmation(
+                language = language,
+                englishText = "Vault temporarily locked: ${outcome.reason}",
+                hinglishText = "Vault abhi locked hai: ${outcome.reason}",
+                hindiText = "वॉल्ट अस्थायी रूप से लॉक है: ${outcome.reason}",
+            ) to false
             RememberOutcome.EmptyOrTooShort -> LanguageMirrorDetector.formatHardwareConfirmation(
                 language = language,
                 englishText = "Please provide at least 4 characters after /remember.",
@@ -4971,4 +5131,10 @@ private suspend fun executeSecondBrainDirectCommand(
         msg to true
     }
     else -> "Unsupported memory operation" to false
+}
+
+private tailrec fun findActivityFromContext(context: Context): Activity? = when (context) {
+    is Activity -> context
+    is ContextWrapper -> findActivityFromContext(context.baseContext)
+    else -> null
 }

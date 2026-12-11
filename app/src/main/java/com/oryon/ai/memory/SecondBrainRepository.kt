@@ -1,6 +1,7 @@
 package com.oryon.ai.memory
 
 import com.oryon.ai.agent.UntrustedObservationSanitizer
+import com.oryon.ai.crypto.VaultLoadResult
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import java.util.UUID
@@ -20,9 +21,17 @@ class SecondBrainRepository(
     private var hydrated = false
     private val entries = mutableListOf<MemoryEntry>()
 
+    @Volatile
+    var isVaultLocked: Boolean = false
+        private set
+
+    @Volatile
+    var lastVaultError: String? = null
+        private set
+
     suspend fun count(): Int = repoMutex.withLock {
         ensureHydratedLocked()
-        entries.size
+        if (isVaultLocked) 0 else entries.size
     }
 
     suspend fun remember(
@@ -46,6 +55,11 @@ class SecondBrainRepository(
 
         return repoMutex.withLock {
             ensureHydratedLocked()
+            if (isVaultLocked) {
+                return@withLock RememberOutcome.Rejected(
+                    lastVaultError ?: "Second Brain vault is temporarily locked; existing memories were preserved.",
+                )
+            }
             val normalizedNew = normalizeForMatch(cleanText)
             val existingIdx = entries.indexOfFirst {
                 it.source == source && normalizeForMatch(it.text) == normalizedNew
@@ -101,6 +115,7 @@ class SecondBrainRepository(
 
         return repoMutex.withLock {
             ensureHydratedLocked()
+            if (isVaultLocked) return@withLock emptyList()
             val snapshot = entries.toList()
             val reEmbedded = mutableListOf<MemoryEntry>()
             val hits = snapshot
@@ -153,6 +168,7 @@ class SecondBrainRepository(
 
         return repoMutex.withLock {
             ensureHydratedLocked()
+            if (isVaultLocked) return@withLock 0
             val before = entries.size
             entries.removeAll { entry ->
                 if (entry.id == cleanQuery) return@removeAll true
@@ -192,10 +208,27 @@ class SecondBrainRepository(
         )
     }
 
+    suspend fun rememberImageNote(
+        caption: String,
+        ocrOrSummary: String,
+        imageUriOrTag: String,
+        nowMs: Long = System.currentTimeMillis(),
+    ): RememberOutcome {
+        val merged = listOf(caption.trim(), ocrOrSummary.trim())
+            .filter { it.isNotEmpty() }
+            .distinct()
+            .joinToString(" — ")
+        return rememberImageNote(
+            caption = merged,
+            imageTag = imageUriOrTag,
+            nowMs = nowMs,
+        )
+    }
+
     suspend fun reindexAll(): Int {
         return repoMutex.withLock {
             ensureHydratedLocked()
-            if (entries.isEmpty()) return@withLock 0
+            if (isVaultLocked || entries.isEmpty()) return@withLock 0
             for (i in entries.indices) {
                 val entry = entries[i]
                 val rebuilt = embedder.embed(entry.text).toList()
@@ -210,6 +243,8 @@ class SecondBrainRepository(
         repoMutex.withLock {
             entries.clear()
             hydrated = true
+            isVaultLocked = false
+            lastVaultError = null
             store.clearAll()
         }
     }
@@ -246,11 +281,31 @@ class SecondBrainRepository(
 
     private suspend fun ensureHydratedLocked() {
         if (hydrated) return
-        val loaded = store.loadEntries()
-            .filter { MemoryPrivacyFilter.shouldAllowIndexing(it.text) }
-        entries.clear()
-        entries.addAll(loaded)
-        hydrated = true
+        when (val result = store.loadEntriesResult()) {
+            is VaultLoadResult.Success -> {
+                val filtered = result.value
+                    .filter { MemoryPrivacyFilter.shouldAllowIndexing(it.text) }
+                entries.clear()
+                entries.addAll(filtered)
+                hydrated = true
+                isVaultLocked = false
+                lastVaultError = null
+                if (result.migratedFromLegacy) {
+                    store.saveEntries(entries.toList())
+                }
+            }
+            VaultLoadResult.NotFound -> {
+                entries.clear()
+                hydrated = true
+                isVaultLocked = false
+                lastVaultError = null
+            }
+            is VaultLoadResult.CorruptOrLocked -> {
+                hydrated = false
+                isVaultLocked = true
+                lastVaultError = result.reason
+            }
+        }
     }
 
     private fun extractContentTokens(text: String): List<String> =

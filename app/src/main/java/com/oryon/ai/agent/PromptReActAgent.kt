@@ -1241,11 +1241,24 @@ Do NOT apologize, refuse, or say you cannot access device features before callin
                 val count = res.optInt("element_count", 0)
                 val pkg = res.optString("package_name", "screen").trim().ifBlank { "screen" }
                 val snapshotText = res.optString("screen_snapshot", "").trim()
+                val cached = res.optBoolean("used_cached_snapshot", false)
                 val header = LanguageMirrorDetector.formatHardwareConfirmation(
                     language = language,
-                    englishText = "Read $count visible elements on $pkg.",
-                    hinglishText = "$pkg par $count visible elements read kiye.",
-                    hindiText = "$pkg पर $count दृश्य तत्व पढ़े गए।",
+                    englishText = if (cached) {
+                        "Using most recent captured app snapshot ($pkg, $count elements)."
+                    } else {
+                        "Read $count visible elements on $pkg."
+                    },
+                    hinglishText = if (cached) {
+                        "Sabse haal ka app snapshot use kiya gaya ($pkg, $count elements)."
+                    } else {
+                        "$pkg par $count visible elements read kiye."
+                    },
+                    hindiText = if (cached) {
+                        "सबसे हालिया कैप्चर किया गया ऐप स्नैपशॉट उपयोग किया गया ($pkg, $count तत्व)।"
+                    } else {
+                        "$pkg पर $count दृश्य तत्व पढ़े गए।"
+                    },
                 )
                 if (snapshotText.isNotEmpty()) "$header\n\n$snapshotText" else header
             }
@@ -1254,11 +1267,24 @@ Do NOT apologize, refuse, or say you cannot access device features before callin
                 val redacted = res.optInt("redacted_count", 0)
                 val pkg = res.optString("package_name", "screen").trim().ifBlank { "screen" }
                 val snapshotText = res.optString("screen_snapshot", "").trim()
+                val cached = res.optBoolean("used_cached_snapshot", false)
                 val header = LanguageMirrorDetector.formatHardwareConfirmation(
                     language = language,
-                    englishText = "Dual-Eyes captured $pkg with $count numbered Set-of-Mark badges ($redacted redacted).",
-                    hinglishText = "Dual-Eyes ne $pkg capture kiya ($count numbered SoM badges, $redacted redacted).",
-                    hindiText = "Dual-Eyes ने $pkg को $count नंबर वाले SoM बैज के साथ कैप्चर किया ($redacted छिपाए गए)।",
+                    englishText = if (cached) {
+                        "Using most recent captured app snapshot ($pkg, $count SoM badges, $redacted redacted)."
+                    } else {
+                        "Dual-Eyes captured $pkg with $count numbered Set-of-Mark badges ($redacted redacted)."
+                    },
+                    hinglishText = if (cached) {
+                        "Sabse haal ka app snapshot use kiya gaya ($pkg, $count SoM badges, $redacted redacted)."
+                    } else {
+                        "Dual-Eyes ne $pkg capture kiya ($count numbered SoM badges, $redacted redacted)."
+                    },
+                    hindiText = if (cached) {
+                        "सबसे हालिया कैप्चर किया गया ऐप स्नैपशॉट उपयोग किया गया ($pkg, $count SoM बैज, $redacted छिपाए गए)।"
+                    } else {
+                        "Dual-Eyes ने $pkg को $count नंबर वाले SoM बैज के साथ कैप्चर किया ($redacted छिपाए गए)।"
+                    },
                 )
                 if (snapshotText.isNotEmpty()) "$header\n\n$snapshotText" else header
             }

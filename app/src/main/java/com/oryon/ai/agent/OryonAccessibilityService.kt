@@ -34,6 +34,7 @@ data class PinnedUiTarget(
     val role: String = "View",
     val label: String = "",
     val editable: Boolean = false,
+    val className: String = "",
 )
 
 data class IndexedScreenNode(
@@ -103,6 +104,7 @@ class OryonAccessibilityService : AccessibilityService() {
         private const val MAX_LABEL_CHARS = 140
         private const val SHARED_MEDIA_DIR = "shared_media"
         private const val SOM_FILE_NAME = "som_latest.jpg"
+        const val RECENT_SNAPSHOT_MAX_AGE_MS = 15_000L
 
         private val screenshotExecutor = Executors.newSingleThreadExecutor { runnable ->
             Thread(runnable, "oryon-som-capture").apply { isDaemon = true }
@@ -113,6 +115,8 @@ class OryonAccessibilityService : AccessibilityService() {
             private set
 
         private val latestSnapshotTargets = AtomicReference<List<PinnedUiTarget>>(emptyList())
+        private val recentNonOryonSnapshot = AtomicReference<Pair<Long, ActiveScreenSnapshot>?>(null)
+        private val recentNonOryonCapture = AtomicReference<Pair<Long, AnnotatedScreenCapture>?>(null)
 
         fun isServiceEnabled(context: Context): Boolean {
             if (instance != null) return true
@@ -154,6 +158,36 @@ class OryonAccessibilityService : AccessibilityService() {
 
         fun currentFocusedPackageName(): String? =
             instance?.currentTargetPackageName()
+
+        fun hasActiveNonSelfTargetWindow(): Boolean =
+            instance?.selectTargetWindowRoot() != null
+
+        fun getRecentNonOryonSnapshot(maxAgeMs: Long = RECENT_SNAPSHOT_MAX_AGE_MS): ActiveScreenSnapshot? {
+            val cached = recentNonOryonSnapshot.get() ?: return null
+            if (System.currentTimeMillis() - cached.first > maxAgeMs) return null
+            return cached.second.takeIf { it.enabled && it.packageName.isNotBlank() && it.protectedWindowNotice == null }
+        }
+
+        fun getRecentNonOryonCapture(maxAgeMs: Long = RECENT_SNAPSHOT_MAX_AGE_MS): AnnotatedScreenCapture? {
+            val cached = recentNonOryonCapture.get() ?: return null
+            if (System.currentTimeMillis() - cached.first > maxAgeMs) return null
+            val path = cached.second.imagePath ?: return null
+            val f = File(path)
+            if (!f.exists() || f.length() <= 0L) return null
+            return cached.second
+        }
+
+        fun bringAppToFront(context: Context, activityClass: Class<*>): Boolean = runCatching {
+            val intent = Intent(context.applicationContext, activityClass).apply {
+                addFlags(
+                    Intent.FLAG_ACTIVITY_NEW_TASK or
+                        Intent.FLAG_ACTIVITY_REORDER_TO_FRONT or
+                        Intent.FLAG_ACTIVITY_SINGLE_TOP,
+                )
+            }
+            (instance ?: context.applicationContext).startActivity(intent)
+            true
+        }.getOrDefault(false)
 
         fun readActiveScreenSnapshot(context: Context): ActiveScreenSnapshot {
             val svc = instance
@@ -203,12 +237,12 @@ class OryonAccessibilityService : AccessibilityService() {
             val appCtx = context.applicationContext
             val sharedDir = File(appCtx.cacheDir, SHARED_MEDIA_DIR).apply { mkdirs() }
             val outFile = File(sharedDir, SOM_FILE_NAME)
-            // Always clear any stale screenshot before attempting a new capture.
-            runCatching { if (outFile.exists()) outFile.delete() }
 
             val svc = instance
             if (svc == null || !isServiceEnabled(appCtx)) {
                 latestSnapshotTargets.set(emptyList())
+                recentNonOryonCapture.set(null)
+                runCatching { if (outFile.exists()) outFile.delete() }
                 val emptySnap = ActiveScreenSnapshot(enabled = false, packageName = "", nodes = emptyList())
                 return AnnotatedScreenCapture(
                     status = "accessibility_disabled",
@@ -234,6 +268,10 @@ class OryonAccessibilityService : AccessibilityService() {
                     message = snapshot.protectedWindowNotice,
                 )
             }
+
+            // Clear any stale screenshot only once we have a verified non-Oryon target window to capture.
+            recentNonOryonCapture.set(null)
+            runCatching { if (outFile.exists()) outFile.delete() }
 
             val (swBitmap, errorCode) = takeHardwareScreenshotBitmap(svc)
             if (swBitmap == null) {
@@ -281,13 +319,15 @@ class OryonAccessibilityService : AccessibilityService() {
 
             val pkg = snapshot.packageName.ifBlank { "active app" }
             val redacted = snapshot.sensitiveRects.size.coerceAtLeast(snapshot.skippedPasswordCount)
-            return AnnotatedScreenCapture(
+            val result = AnnotatedScreenCapture(
                 status = "ok",
                 imagePath = outFile.absolutePath,
                 snapshot = snapshot,
                 redactedSensitiveCount = redacted,
                 message = "Captured Dual-Eyes SoM view of $pkg (${snapshot.nodes.size} UI badges, $redacted redacted).",
             )
+            recentNonOryonCapture.set(System.currentTimeMillis() to result)
+            return result
         }
 
         @RequiresApi(Build.VERSION_CODES.R)
@@ -448,6 +488,7 @@ class OryonAccessibilityService : AccessibilityService() {
                                     viewIdResourceName = viewId,
                                 )
                             )
+                            val nodeClass = safeNodeOp("") { node.className?.toString().orEmpty() }
                             pinnedTargets.add(
                                 PinnedUiTarget(
                                     index = idx,
@@ -457,6 +498,7 @@ class OryonAccessibilityService : AccessibilityService() {
                                     role = role,
                                     label = label,
                                     editable = editable,
+                                    className = nodeClass,
                                 )
                             )
                         }
@@ -472,13 +514,17 @@ class OryonAccessibilityService : AccessibilityService() {
         }
 
         latestSnapshotTargets.set(pinnedTargets)
-        return ActiveScreenSnapshot(
+        val snap = ActiveScreenSnapshot(
             enabled = true,
             packageName = pkg,
             nodes = collected,
             skippedPasswordCount = skippedPasswords,
             sensitiveRects = sensitiveRects,
         )
+        if (pkg.isNotBlank()) {
+            recentNonOryonSnapshot.set(System.currentTimeMillis() to snap)
+        }
+        return snap
     }
 
     fun verifyPinnedTarget(
@@ -778,7 +824,16 @@ class OryonAccessibilityService : AccessibilityService() {
                 val nodePkg = node.packageName?.toString()?.takeIf { it.isNotBlank() }
                 val pkgMatches = nodePkg == null || nodePkg == target.packageName
                 val nodeId = node.viewIdResourceName?.takeIf { it.isNotBlank() }
-                val idMatches = target.viewIdResourceName == nodeId
+                val idMatches = if (target.viewIdResourceName != null) {
+                    nodeId == target.viewIdResourceName
+                } else {
+                    // Fail closed on Compose / Flutter elements with null resource IDs by verifying className + label.
+                    val nodeClass = node.className?.toString().orEmpty()
+                    val nodeLabel = extractNodeLabel(node)
+                    val roleOk = target.className.isBlank() || nodeClass == target.className
+                    val labelOk = target.label.isBlank() || nodeLabel.equals(target.label.trim(), ignoreCase = true)
+                    roleOk && labelOk
+                }
                 pkgMatches && idMatches && outRect == target.bounds
             }
             if (matches) return node

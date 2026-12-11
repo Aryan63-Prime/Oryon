@@ -1,5 +1,8 @@
 package com.oryon.ai.server
 
+import com.oryon.ai.crypto.InMemoryTestRootSealer
+import com.oryon.ai.crypto.OryonPqcEnvelopeCipher
+import com.oryon.ai.crypto.OryonPqcKeyManager
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -10,15 +13,23 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
+import org.junit.Rule
 import org.junit.Test
+import org.junit.rules.TemporaryFolder
 import java.io.BufferedReader
+import java.io.File
 import java.io.InputStreamReader
 import java.net.HttpURLConnection
+import java.net.Socket
 import java.net.URL
+import java.util.Base64
 
 class LocalEdgeServerTest {
 
-    private data class HttpResp(val code: Int, val body: String)
+    @get:Rule
+    val tempFolder = TemporaryFolder()
+
+    private data class HttpResp(val code: Int, val body: String, val pqcHeader: String? = null)
 
     private fun request(
         port: Int,
@@ -42,10 +53,11 @@ class LocalEdgeServerTest {
             }
         }
         val code = conn.responseCode
+        val pqcHeader = conn.getHeaderField("X-Oryon-PQC-Suite")
         val stream = if (code >= 400) conn.errorStream else conn.inputStream
         val body = stream?.use { BufferedReader(InputStreamReader(it, Charsets.UTF_8)).readText() }.orEmpty()
         conn.disconnect()
-        return HttpResp(code, body)
+        return HttpResp(code, body, pqcHeader)
     }
 
     @Test
@@ -171,6 +183,120 @@ class LocalEdgeServerTest {
         } finally {
             server.stop()
             assertFalse(server.isRunning)
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun enforcesStrictHeaderFramingPqcLanTunnelAndSlowlorisCap() {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val km = OryonPqcKeyManager(File(tempFolder.root, "edge_id.bin"), InMemoryTestRootSealer())
+        val pqcCipher = OryonPqcEnvelopeCipher(km)
+        var requirePqcOnLan = false
+
+        val server = LocalEdgeServer(
+            scope = scope,
+            activeModelProvider = { "gemma-4-E2B-sm8750.litertlm" to "Hexagon HTP V79" },
+            completeChat = { prompt, _ -> "PQC reply: $prompt" },
+            readDeviceStatus = { """{"battery_percent":91,"thermal_status":"Nominal"}""" },
+            recallSecondBrain = { query, topK -> """{"query":"$query","top_k":$topK,"hits":[]}""" },
+            pqcCipher = pqcCipher,
+            requirePqcOnLan = { requirePqcOnLan },
+        )
+
+        val slowlorisSockets = mutableListOf<Socket>()
+        try {
+            val port = server.start(port = 0, allowLan = true)
+            val token = server.bearerToken
+
+            // 1. Truncated headers without \r\n\r\n must fail fast with 400 Bad Request
+            Socket("127.0.0.1", port).use { raw ->
+                raw.soTimeout = 5000
+                raw.getOutputStream().write("GET /health HTTP/1.1\r\nHost: localhost\r\n".toByteArray(Charsets.US_ASCII))
+                raw.getOutputStream().flush()
+                raw.shutdownOutput()
+                val firstLine = BufferedReader(InputStreamReader(raw.getInputStream(), Charsets.UTF_8)).readLine().orEmpty()
+                assertTrue("Expected 400 Bad Request on truncated headers, got: $firstLine", firstLine.contains("400"))
+            }
+
+            // 2. /v1/pqc/public-key exposes PQC suite header and 1184-byte ML-KEM-768 key
+            val pkResp = request(port, "GET", "/v1/pqc/public-key", token = token)
+            assertEquals(200, pkResp.code)
+            assertEquals(OryonPqcKeyManager.SUITE_NAME, pkResp.pqcHeader)
+            val pkJson = JSONObject(pkResp.body)
+            val serverEk = Base64.getDecoder().decode(pkJson.getString("public_key_b64"))
+            assertEquals(1184, serverEk.size)
+
+            // 3. Plaintext LAN call returns 426 when requirePqcOnLan=true while PQC envelope succeeds
+            requirePqcOnLan = true
+            val cleartextMcp = request(
+                port,
+                "POST",
+                "/mcp/call",
+                token = token,
+                jsonBody = """{"name":"get_device_status","arguments":{}}""",
+            )
+            assertEquals(426, cleartextMcp.code)
+
+            val allowedPayload = JSONObject()
+                .put("path", "/mcp/call")
+                .put("body", JSONObject().put("name", "get_device_status").put("arguments", JSONObject()))
+                .toString()
+            val encEnvelope = OryonPqcEnvelopeCipher.encryptToPublicKey(
+                serverEk,
+                allowedPayload.toByteArray(Charsets.UTF_8),
+                LocalEdgeServer.PQC_LAN_DOMAIN,
+            )
+            val envReq = JSONObject().put("envelope_b64", Base64.getEncoder().encodeToString(encEnvelope)).toString()
+            val envResp = request(port, "POST", "/v1/pqc/envelope", token = token, jsonBody = envReq)
+            assertEquals(200, envResp.code)
+            assertTrue(envResp.body.contains("battery_percent"))
+
+            // 4. PQC envelope still enforces strict read-only MCP allowlist (403 on mutating tool)
+            val forbiddenPayload = JSONObject()
+                .put("path", "/mcp/call")
+                .put("body", JSONObject().put("name", "toggle_flashlight").put("arguments", JSONObject()))
+                .toString()
+            val forbiddenEnv = OryonPqcEnvelopeCipher.encryptToPublicKey(
+                serverEk,
+                forbiddenPayload.toByteArray(Charsets.UTF_8),
+                LocalEdgeServer.PQC_LAN_DOMAIN,
+            )
+            val forbiddenResp = request(
+                port,
+                "POST",
+                "/v1/pqc/envelope",
+                token = token,
+                jsonBody = JSONObject().put("envelope_b64", Base64.getEncoder().encodeToString(forbiddenEnv)).toString(),
+            )
+            assertEquals(403, forbiddenResp.code)
+
+            // 5. Connection cap (8 permits) rejects excess stalled clients with 503
+            repeat(LocalEdgeServer.MAX_CONCURRENT_CONNECTIONS) {
+                val stalled = Socket("127.0.0.1", port)
+                stalled.soTimeout = 5000
+                stalled.getOutputStream().write("GET /".toByteArray(Charsets.US_ASCII))
+                stalled.getOutputStream().flush()
+                slowlorisSockets.add(stalled)
+            }
+            Thread.sleep(150)
+            var overflowCodeLine = ""
+            repeat(3) {
+                if (!overflowCodeLine.contains("503")) {
+                    Socket("127.0.0.1", port).use { excess ->
+                        excess.soTimeout = 3000
+                        excess.getOutputStream().write("GET /health HTTP/1.1\r\n\r\n".toByteArray(Charsets.US_ASCII))
+                        excess.getOutputStream().flush()
+                        overflowCodeLine = BufferedReader(InputStreamReader(excess.getInputStream(), Charsets.UTF_8))
+                            .readLine()
+                            .orEmpty()
+                    }
+                }
+            }
+            assertTrue("Expected 503 Service Unavailable beyond connection cap, got: $overflowCodeLine", overflowCodeLine.contains("503"))
+        } finally {
+            slowlorisSockets.forEach { runCatching { it.close() } }
+            server.stop()
             scope.cancel()
         }
     }

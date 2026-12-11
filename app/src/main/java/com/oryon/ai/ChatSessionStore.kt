@@ -3,6 +3,8 @@ package com.oryon.ai
 import android.content.Context
 import com.oryon.ai.agent.UndoableChangeKind
 import com.oryon.ai.agent.VerifiedChangeRecord
+import com.oryon.ai.crypto.OryonPqcFileStore
+import com.oryon.ai.crypto.VaultLoadResult
 import com.oryon.ai.ui.components.AttachmentKind
 import com.oryon.ai.ui.components.ChatMessage
 import com.oryon.ai.ui.components.ChatSession
@@ -10,41 +12,111 @@ import com.oryon.ai.ui.components.RuntimeStep
 import com.oryon.ai.ui.components.SessionStatus
 import com.oryon.ai.ui.components.StepStatus
 import com.oryon.ai.ui.components.TurnBenchmarkMetrics
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
+import java.util.Collections
 
 /**
- * Atomic JSON store for grouped multi-turn [ChatSession] threads in `filesDir/chat_sessions.json`.
+ * Atomic store for grouped multi-turn [ChatSession] threads.
+ * Uses [OryonPqcFileStore] (`chat_sessions.pq.enc`, domain `oryon:chat_sessions:v1`) when configured,
+ * auto-migrates legacy `chat_sessions.json`, and fails closed if encrypted state cannot be decrypted.
  */
-internal object ChatSessionStore {
+object ChatSessionStore {
 
     private const val FILE_NAME = "chat_sessions.json"
+    private const val PQC_FILE_NAME = "chat_sessions.pq.enc"
     private const val TEMP_FILE_NAME = "chat_sessions.json.tmp"
+    const val PQC_DOMAIN = "oryon:chat_sessions:v1"
     private const val MAX_SESSIONS = 40
     private const val MAX_MESSAGES_PER_SESSION = 120
+    private val storeMutex = Mutex()
     private val storeLock = Any()
+    private val lockedDirKeys = Collections.synchronizedSet(HashSet<String>())
 
-    fun load(context: Context): List<ChatSession> = synchronized(storeLock) {
-        val file = File(context.filesDir, FILE_NAME)
-        if (!file.exists()) return emptyList()
-        val raw = runCatching { file.readText() }.getOrNull().orEmpty()
-        return parseSessionsFromJson(raw)
+    suspend fun load(
+        context: Context,
+        pqcFileStore: OryonPqcFileStore? = null,
+    ): List<ChatSession> = when (val res = loadResult(context.applicationContext.filesDir, pqcFileStore)) {
+        is VaultLoadResult.Success -> res.value
+        VaultLoadResult.NotFound, is VaultLoadResult.CorruptOrLocked -> emptyList()
     }
 
-    internal fun parseSessionsFromJson(raw: String): List<ChatSession> {
+    suspend fun loadResult(
+        filesDir: File,
+        pqcFileStore: OryonPqcFileStore? = null,
+    ): VaultLoadResult<List<ChatSession>> = storeMutex.withLock {
+        withContext(Dispatchers.IO) {
+            val dirKey = filesDir.canonicalPath
+            val legacyFile = File(filesDir, FILE_NAME)
+            val pqcFile = File(filesDir, PQC_FILE_NAME)
+
+            if (pqcFileStore != null) {
+                return@withContext when (
+                    val res = pqcFileStore.readUtf8(pqcFile, PQC_DOMAIN, legacyPlaintextFile = legacyFile)
+                ) {
+                    is VaultLoadResult.Success -> {
+                        try {
+                            val parsed = parseSessionsFromJsonStrict(res.value)
+                            lockedDirKeys.remove(dirKey)
+                            VaultLoadResult.Success(parsed, migratedFromLegacy = res.migratedFromLegacy)
+                        } catch (e: Throwable) {
+                            lockedDirKeys.add(dirKey)
+                            VaultLoadResult.CorruptOrLocked("Corrupt chat sessions JSON payload", e)
+                        }
+                    }
+                    VaultLoadResult.NotFound -> {
+                        lockedDirKeys.remove(dirKey)
+                        VaultLoadResult.NotFound
+                    }
+                    is VaultLoadResult.CorruptOrLocked -> {
+                        lockedDirKeys.add(dirKey)
+                        res
+                    }
+                }
+            }
+
+            if (pqcFile.exists()) {
+                lockedDirKeys.add(dirKey)
+                return@withContext VaultLoadResult.CorruptOrLocked("PQC chat session store requires OryonPqcFileStore")
+            }
+            if (!legacyFile.exists()) {
+                lockedDirKeys.remove(dirKey)
+                return@withContext VaultLoadResult.NotFound
+            }
+            val raw = synchronized(storeLock) {
+                runCatching { legacyFile.readText() }.getOrElse { e ->
+                    return@withContext VaultLoadResult.CorruptOrLocked("Failed reading $FILE_NAME", e)
+                }
+            }
+            lockedDirKeys.remove(dirKey)
+            VaultLoadResult.Success(parseSessionsFromJson(raw), migratedFromLegacy = false)
+        }
+    }
+
+    fun isVaultLocked(filesDir: File): Boolean =
+        lockedDirKeys.contains(filesDir.canonicalPath)
+
+    internal fun parseSessionsFromJsonStrict(raw: String): List<ChatSession> {
         if (raw.isBlank()) return emptyList()
-        val arr = runCatching { JSONArray(raw) }.getOrNull() ?: return emptyList()
+        val arr = JSONArray(raw)
         return buildList(arr.length()) {
             for (i in 0 until arr.length()) {
-                val itemObj = runCatching { arr.optJSONObject(i) }.getOrNull() ?: continue
+                val itemObj = arr.optJSONObject(i) ?: continue
                 runCatching { parseSession(itemObj) }.getOrNull()?.let { add(it) }
             }
         }.sortedByDescending { it.updatedAtMs }
     }
+
+    internal fun parseSessionsFromJson(raw: String): List<ChatSession> =
+        runCatching { parseSessionsFromJsonStrict(raw) }.getOrDefault(emptyList())
 
     internal fun serializeSessionsToJson(sessions: List<ChatSession>): String {
         val arr = JSONArray()
@@ -57,55 +129,101 @@ internal object ChatSessionStore {
         return arr.toString()
     }
 
-    fun save(context: Context, sessions: List<ChatSession>) {
-        synchronized(storeLock) {
-            val file = File(context.filesDir, FILE_NAME)
-            val tmpFile = File(context.filesDir, TEMP_FILE_NAME)
-            if (sessions.isEmpty()) {
-                tmpFile.delete()
-                file.delete()
-                return
+    suspend fun save(
+        context: Context,
+        sessions: List<ChatSession>,
+        pqcFileStore: OryonPqcFileStore? = null,
+    ) = saveToDir(context.applicationContext.filesDir, sessions, pqcFileStore)
+
+    suspend fun saveToDir(
+        filesDir: File,
+        sessions: List<ChatSession>,
+        pqcFileStore: OryonPqcFileStore? = null,
+    ) = storeMutex.withLock {
+        withContext(Dispatchers.IO) {
+            val dirKey = filesDir.canonicalPath
+            if (lockedDirKeys.contains(dirKey)) return@withContext
+
+            val legacyFile = File(filesDir, FILE_NAME)
+            val pqcFile = File(filesDir, PQC_FILE_NAME)
+
+            if (pqcFileStore != null) {
+                if (sessions.isEmpty()) {
+                    pqcFileStore.deleteBoth(pqcFile, legacyFile)
+                    return@withContext
+                }
+                val payload = serializeSessionsToJson(sessions)
+                runCatching {
+                    pqcFileStore.writeUtf8(pqcFile, payload, PQC_DOMAIN)
+                    legacyFile.delete()
+                }
+                return@withContext
             }
-            val jsonBytes = serializeSessionsToJson(sessions).toByteArray(Charsets.UTF_8)
-            try {
-                FileOutputStream(tmpFile).use { fos ->
-                    fos.write(jsonBytes)
-                    fos.flush()
-                    fos.fd.sync()
-                }
-                val moved = runCatching {
-                    Files.move(
-                        tmpFile.toPath(),
-                        file.toPath(),
-                        StandardCopyOption.REPLACE_EXISTING,
-                        StandardCopyOption.ATOMIC_MOVE,
-                    )
-                    true
-                }.recoverCatching {
-                    Files.move(
-                        tmpFile.toPath(),
-                        file.toPath(),
-                        StandardCopyOption.REPLACE_EXISTING,
-                    )
-                    true
-                }.getOrDefault(false)
-                if (!moved && !tmpFile.renameTo(file)) {
-                    tmpFile.copyTo(file, overwrite = true)
-                }
-            } catch (_: Throwable) {
-                // Keep previous valid history intact if atomic write fails
-            } finally {
-                if (tmpFile.exists()) {
+
+            synchronized(storeLock) {
+                val tmpFile = File(filesDir, TEMP_FILE_NAME)
+                if (sessions.isEmpty()) {
                     tmpFile.delete()
+                    legacyFile.delete()
+                    return@synchronized
+                }
+                val jsonBytes = serializeSessionsToJson(sessions).toByteArray(Charsets.UTF_8)
+                try {
+                    FileOutputStream(tmpFile).use { fos ->
+                        fos.write(jsonBytes)
+                        fos.flush()
+                        fos.fd.sync()
+                    }
+                    val moved = runCatching {
+                        Files.move(
+                            tmpFile.toPath(),
+                            legacyFile.toPath(),
+                            StandardCopyOption.REPLACE_EXISTING,
+                            StandardCopyOption.ATOMIC_MOVE,
+                        )
+                        true
+                    }.recoverCatching {
+                        Files.move(
+                            tmpFile.toPath(),
+                            legacyFile.toPath(),
+                            StandardCopyOption.REPLACE_EXISTING,
+                        )
+                        true
+                    }.getOrDefault(false)
+                    if (!moved && !tmpFile.renameTo(legacyFile)) {
+                        tmpFile.copyTo(legacyFile, overwrite = true)
+                    }
+                } catch (_: Throwable) {
+                    // Keep previous valid history intact if atomic write fails
+                } finally {
+                    if (tmpFile.exists()) {
+                        tmpFile.delete()
+                    }
                 }
             }
         }
     }
 
-    fun clearAll(context: Context) {
-        synchronized(storeLock) {
-            File(context.filesDir, TEMP_FILE_NAME).delete()
-            File(context.filesDir, FILE_NAME).delete()
+    suspend fun clearAll(
+        context: Context,
+        pqcFileStore: OryonPqcFileStore? = null,
+    ) = clearAll(context.applicationContext.filesDir, pqcFileStore)
+
+    suspend fun clearAll(
+        filesDir: File,
+        pqcFileStore: OryonPqcFileStore? = null,
+    ) = storeMutex.withLock {
+        withContext(Dispatchers.IO) {
+            val dirKey = filesDir.canonicalPath
+            lockedDirKeys.remove(dirKey)
+            val legacyFile = File(filesDir, FILE_NAME)
+            val pqcFile = File(filesDir, PQC_FILE_NAME)
+            pqcFileStore?.deleteBoth(pqcFile, legacyFile)
+            synchronized(storeLock) {
+                File(filesDir, TEMP_FILE_NAME).delete()
+                legacyFile.delete()
+                pqcFile.delete()
+            }
         }
     }
 

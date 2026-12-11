@@ -651,6 +651,7 @@ fun ComfortAndAccessScreen(
     edgeServerRunning: Boolean,
     edgeServerPort: Int,
     edgeAllowLan: Boolean,
+    edgeRequirePqcOnLan: Boolean = false,
     edgeBearerToken: String,
     accentColor: Color,
     onToggleReduceMotion: (Boolean) -> Unit,
@@ -659,6 +660,7 @@ fun ComfortAndAccessScreen(
     onWipeAllMemories: () -> Unit,
     onToggleEdgeServer: (Boolean) -> Unit,
     onToggleEdgeAllowLan: (Boolean) -> Unit,
+    onToggleEdgeRequirePqcOnLan: (Boolean) -> Unit = {},
     onRotateEdgeToken: () -> Unit,
     onCopyText: (label: String, text: String) -> Unit,
     onOpenAndroidDisplaySettings: () -> Unit,
@@ -1186,6 +1188,56 @@ fun ComfortAndAccessScreen(
                                 fontWeight = if (active) FontWeight.Medium else FontWeight.Normal,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                }
+
+                if (edgeAllowLan) {
+                    Spacer(modifier = Modifier.height(12.dp))
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(OryonColors.AccentAmber.copy(alpha = 0.10f))
+                            .border(
+                                BorderStroke(1.dp, OryonColors.AccentAmber.copy(alpha = 0.45f)),
+                                RoundedCornerShape(14.dp),
+                            )
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Text(
+                            text = "LAN binds cleartext HTTP over Wi-Fi. Enable 'Require PQC Envelope on LAN' for ML-KEM-768 encryption.",
+                            color = OryonColors.AccentAmber,
+                            fontSize = 11.5.sp,
+                            lineHeight = 16.sp,
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+                                Text(
+                                    text = "Require PQC Envelope on LAN",
+                                    color = OryonColors.Primary,
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.Medium,
+                                )
+                                Text(
+                                    text = if (edgeRequirePqcOnLan) {
+                                        "Enforced · rejects cleartext POST via HTTP 426 (/v1/pqc/envelope only)"
+                                    } else {
+                                        "Optional · cleartext /v1/chat/completions & /mcp/call allowed on LAN"
+                                    },
+                                    color = OryonColors.Secondary,
+                                    fontSize = 11.sp,
+                                    lineHeight = 15.sp,
+                                )
+                            }
+                            OryonComfortSwitch(
+                                checked = edgeRequirePqcOnLan,
+                                onCheckedChange = onToggleEdgeRequirePqcOnLan,
                             )
                         }
                     }

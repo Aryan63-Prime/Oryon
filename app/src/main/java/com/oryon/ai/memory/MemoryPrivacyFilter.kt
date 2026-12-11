@@ -40,6 +40,14 @@ object MemoryPrivacyFilter {
         RegexOption.IGNORE_CASE,
     )
 
+    private val contextualCodeRegex = Regex(
+        """(?i)(?:\b\d{4,8}\b\s+(?:is\s+)?(?:your|the)\s+(?:otp|code|login\s+code|verification\s+code|passcode|pin)\b|\b(?:g|fb|wa|ig)-\d{4,8}\b|\b(?:verification|login|security|auth(?:entication)?)\s+code\s*(?:is|:|-)?\s*\d{4,8}\b)""",
+    )
+
+    private val bankTxnRegex = Regex(
+        """(?i)(?:\b(?:a/c|acct|account)\s*(?:no\.?\s*)?(?:xx+|x+|\*{2,})\d{2,6}\b|\b(?:debited|credited)\s+(?:by\s+|with\s+)?(?:rs\.?|inr|₹|\$)\s*[\d,]+(?:\.\d{1,2})?\b|\bupi\s*(?:ref|txn|id)\b)""",
+    )
+
     fun isPackageBlocked(packageName: String?): Boolean {
         if (packageName.isNullOrBlank()) return false
         val pkg = packageName.trim().lowercase()
@@ -48,7 +56,12 @@ object MemoryPrivacyFilter {
     }
 
     fun isContentSensitive(text: String): Boolean =
-        sensitiveContentRegex.containsMatchIn(text)
+        sensitiveContentRegex.containsMatchIn(text) ||
+            contextualCodeRegex.containsMatchIn(text) ||
+            bankTxnRegex.containsMatchIn(text)
+
+    fun shouldReject(text: String, sourcePackage: String? = null): Boolean =
+        !shouldAllowIndexing(text, sourcePackage)
 
     fun shouldAllowIndexing(text: String, sourcePackage: String? = null): Boolean {
         val trimmed = text.trim()

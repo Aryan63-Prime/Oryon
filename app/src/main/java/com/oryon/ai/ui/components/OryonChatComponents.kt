@@ -1174,6 +1174,7 @@ fun OryonGlassComposer(
     onOpenAccessibilityOnboarding: () -> Unit,
     attachment: OryonAttachment?,
     onRemoveAttachment: () -> Unit,
+    onSaveImageToSecondBrain: (() -> Unit)? = null,
     onOpenAttachments: () -> Unit,
     onToggleVoiceRecording: () -> Unit,
     isRecordingVoice: Boolean,
@@ -1297,6 +1298,29 @@ fun OryonGlassComposer(
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f),
                     )
+                    if (attachment.kind == AttachmentKind.IMAGE && onSaveImageToSecondBrain != null) {
+                        Box(
+                            modifier = Modifier
+                                .padding(end = 4.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(OryonColors.GlassInset)
+                                .border(
+                                    BorderStroke(1.dp, accentColor.copy(alpha = 0.45f)),
+                                    RoundedCornerShape(10.dp),
+                                )
+                                .clickable(enabled = !isGenerating) { onSaveImageToSecondBrain() }
+                                .padding(horizontal = 8.dp, vertical = 5.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = "Save to Second Brain",
+                                color = accentColor,
+                                fontSize = 10.5.sp,
+                                fontWeight = FontWeight.Medium,
+                                maxLines = 1,
+                            )
+                        }
+                    }
                     Box(
                         modifier = Modifier
                             .size(38.dp)
