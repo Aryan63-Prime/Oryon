@@ -9,6 +9,9 @@ object SlashCommandRegistry {
     @Volatile
     private var compiledWorkflows: List<CompiledWorkflow> = emptyList()
 
+    @Volatile
+    private var customSkills: List<OryonSkillDefinition> = emptyList()
+
     val commands: List<SlashCommandSpec> = listOf(
         SlashCommandSpec(
             command = "/flash",
@@ -115,6 +118,27 @@ object SlashCommandRegistry {
             description = "Start/stop offline Audio Scribe memo -> PQC Second Brain",
             riskLevel = ActionRiskLevel.SAFE_READ_ONLY,
         ),
+        SlashCommandSpec(
+            command = "/scan",
+            aliases = emptyList(),
+            usage = "/scan [receipt|whiteboard]",
+            description = "Live camera receipt/whiteboard/visual check via local VLM",
+            riskLevel = ActionRiskLevel.SAFE_READ_ONLY,
+        ),
+        SlashCommandSpec(
+            command = "/import",
+            aliases = emptyList(),
+            usage = "/import <hf-url-or-qr>",
+            description = "Validate Hugging Face .litertlm/.gguf link or QR before download",
+            riskLevel = ActionRiskLevel.EXTERNAL_CONFIRM,
+        ),
+        SlashCommandSpec(
+            command = "/skills",
+            aliases = emptyList(),
+            usage = "/skills [remove <id>]",
+            description = "List or remove PQC-encrypted custom skills (0 tok)",
+            riskLevel = ActionRiskLevel.SAFE_READ_ONLY,
+        ),
     )
 
     fun isBuiltInCommand(slashName: String): Boolean {
@@ -131,6 +155,12 @@ object SlashCommandRegistry {
 
     fun getCompiledWorkflows(): List<CompiledWorkflow> = compiledWorkflows
 
+    fun setCustomSkills(skills: List<OryonSkillDefinition>) {
+        customSkills = skills.filterNot { isBuiltInCommand(it.triggerCommand) }
+    }
+
+    fun getCustomSkills(): List<OryonSkillDefinition> = customSkills
+
     fun allCommands(): List<SlashCommandSpec> {
         val macroSpecs = compiledWorkflows.map { wf ->
             SlashCommandSpec(
@@ -145,7 +175,16 @@ object SlashCommandRegistry {
                 },
             )
         }
-        return commands + macroSpecs
+        val skillSpecs = customSkills.map { skill ->
+            SlashCommandSpec(
+                command = skill.triggerCommand,
+                aliases = emptyList(),
+                usage = "${skill.triggerCommand} [input]",
+                description = "Skill (${skill.name}): ${skill.description.ifBlank { "Custom local prompt" }}",
+                riskLevel = skill.riskLevel,
+            )
+        }
+        return commands + macroSpecs + skillSpecs
     }
 
     fun filterSuggestions(input: String): List<SlashCommandSpec> {
@@ -474,6 +513,77 @@ object SlashCommandRegistry {
                     directTool = ToolDispatchSpec("audio_scribe_toggle", mapOf("action" to action)),
                     rationale = "Offline Audio Scribe toggle",
                 )
+            }
+            "/scan" -> {
+                val raw = trimmed.drop(cmd.length).trim()
+                val firstToken = raw.substringBefore(' ').lowercase()
+                val (mode, note) = when (firstToken) {
+                    "receipt", "bill", "invoice" -> "receipt" to raw.drop(firstToken.length).trim()
+                    "whiteboard", "board", "notes", "diagram" -> "whiteboard" to raw.drop(firstToken.length).trim()
+                    "general" -> "general" to raw.drop(firstToken.length).trim()
+                    else -> "general" to raw
+                }
+                val args = buildMap {
+                    put("mode", mode)
+                    if (note.isNotEmpty()) put("note", note)
+                }
+                DecisionRouteResult(
+                    intent = RouteIntent.DIRECT_TOOL,
+                    riskLevel = ActionRiskLevel.SAFE_READ_ONLY,
+                    confidence = 1.0f,
+                    language = language,
+                    tier = RouterTier.SLASH_COMMAND,
+                    latencyMs = elapsedMs,
+                    directTool = ToolDispatchSpec("camera_vision_check", args),
+                    rationale = "Live thermal-guarded camera vision check",
+                )
+            }
+            "/import" -> {
+                val raw = trimmed.drop(cmd.length).trim()
+                if (raw.isEmpty()) return null
+                DecisionRouteResult(
+                    intent = RouteIntent.DIRECT_TOOL,
+                    riskLevel = ActionRiskLevel.EXTERNAL_CONFIRM,
+                    confidence = 1.0f,
+                    language = language,
+                    tier = RouterTier.SLASH_COMMAND,
+                    latencyMs = elapsedMs,
+                    directTool = ToolDispatchSpec("model_import_validate", mapOf("raw" to raw)),
+                    rationale = "Verify Hugging Face model link / QR before download",
+                )
+            }
+            "/skills" -> {
+                val argRaw = trimmed.drop(cmd.length).trim()
+                when {
+                    argRaw.isEmpty() -> DecisionRouteResult(
+                        intent = RouteIntent.DIRECT_TOOL,
+                        riskLevel = ActionRiskLevel.SAFE_READ_ONLY,
+                        confidence = 1.0f,
+                        language = language,
+                        tier = RouterTier.SLASH_COMMAND,
+                        latencyMs = elapsedMs,
+                        directTool = ToolDispatchSpec("skill_manage", mapOf("action" to "list")),
+                        rationale = "List PQC-encrypted custom skills",
+                    )
+                    argRaw.startsWith("remove ", ignoreCase = true) -> {
+                        val targetId = argRaw.drop(7).trim()
+                        if (targetId.isEmpty()) return null
+                        DecisionRouteResult(
+                            intent = RouteIntent.DIRECT_TOOL,
+                            riskLevel = ActionRiskLevel.SAFE_READ_ONLY,
+                            confidence = 1.0f,
+                            language = language,
+                            tier = RouterTier.SLASH_COMMAND,
+                            latencyMs = elapsedMs,
+                            directTool = ToolDispatchSpec(
+                                "skill_manage",
+                                mapOf("action" to "remove", "id" to targetId),
+                            ),
+                            rationale = "Remove custom skill",
+                        )
+                    }
+                    else -> null
+                }
             }
             else -> null
         }

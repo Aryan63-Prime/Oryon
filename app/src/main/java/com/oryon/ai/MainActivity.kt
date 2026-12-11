@@ -3,6 +3,7 @@ package com.oryon.ai
 import android.Manifest
 import android.app.Activity
 import android.app.ActivityManager
+import android.app.DownloadManager
 import android.content.ComponentCallbacks2
 import android.content.Context
 import android.content.ContextWrapper
@@ -12,6 +13,7 @@ import android.content.res.Configuration
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Environment
 import android.os.PowerManager
 import android.provider.Settings
 import android.widget.Toast
@@ -77,11 +79,15 @@ import com.oryon.ai.agent.LanguageMirrorDetector
 import com.oryon.ai.agent.OryonAccessibilityService
 import com.oryon.ai.agent.OryonDecisionEngine
 import com.oryon.ai.agent.OryonPhoneTools
+import com.oryon.ai.agent.OryonSkillDefinition
+import com.oryon.ai.agent.OryonSkillRepository
+import com.oryon.ai.agent.OryonSkillScanner
 import com.oryon.ai.agent.PendingPhoneAction
 import com.oryon.ai.agent.PromptReActAgent
 import com.oryon.ai.agent.ReActStreamFilter
 import com.oryon.ai.agent.RouteIntent
 import com.oryon.ai.agent.RouterTier
+import com.oryon.ai.agent.SkillScanVerdict
 import com.oryon.ai.agent.SlashCommandRegistry
 import com.oryon.ai.agent.ToolDispatchSpec
 import com.oryon.ai.agent.UntrustedObservationSanitizer
@@ -96,6 +102,11 @@ import com.oryon.ai.memory.RememberOutcome
 import com.oryon.ai.memory.SecondBrainRepository
 import com.oryon.ai.memory.SecondBrainRuntime
 import com.oryon.ai.memory.SwappableEmbeddingProvider
+import com.oryon.ai.models.ModelImportParseResult
+import com.oryon.ai.models.ModelPackageFormat
+import com.oryon.ai.models.ModelUrlValidator
+import com.oryon.ai.models.ValidatedModelImport
+import com.oryon.ai.vision.VisionPromptBuilder
 import com.oryon.ai.runtime.ContextWindowPlan
 import com.oryon.ai.runtime.InfiniteContextManager
 import com.oryon.ai.runtime.OryonRuntimeController
@@ -142,6 +153,7 @@ import com.oryon.ai.ui.theme.OryonTheme
 import com.oryon.ai.voice.AudioScribeSession
 import com.oryon.ai.voice.StreamingSentenceBuffer
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
@@ -339,6 +351,9 @@ fun OryonApp(
     var activeScribeSession by remember { mutableStateOf(AudioScribeSession()) }
     val ttsSpeaking by controller.offlineTts.isSpeaking.collectAsState()
     var pendingCameraPhotoPath by rememberSaveable { mutableStateOf<String?>(null) }
+    var pendingVisionCheckModeName by rememberSaveable { mutableStateOf<String?>(null) }
+    var pendingVisionExtraNote by rememberSaveable { mutableStateOf<String?>(null) }
+    var pendingVisionLanguageName by rememberSaveable { mutableStateOf<String?>(null) }
     var accessibilityEnabled by remember {
         mutableStateOf(OryonAccessibilityService.isServiceEnabled(context))
     }
@@ -360,6 +375,7 @@ fun OryonApp(
     var savedWorkflows by remember { mutableStateOf<List<CompiledWorkflow>>(emptyList()) }
     var memoryCount by remember { mutableIntStateOf(0) }
     var docPackCount by remember { mutableIntStateOf(0) }
+    var skillCount by remember { mutableIntStateOf(0) }
     var activeRollingSummary by remember { mutableStateOf("") }
     var activeSummarizedCount by remember { mutableIntStateOf(0) }
     var activeEmbedderLabel by remember { mutableStateOf(secondBrainEmbedder.activeLabel) }
@@ -396,7 +412,7 @@ fun OryonApp(
         ActiveRuntime.NONE -> false
     }
 
-    val slashSuggestions = remember(inputText, isGenerating, isLoadingModel, isRecordingVoice, savedWorkflows) {
+    val slashSuggestions = remember(inputText, isGenerating, isLoadingModel, isRecordingVoice, savedWorkflows, skillCount) {
         val raw = inputText.trimStart()
         if (!isGenerating && !isLoadingModel && !isRecordingVoice && raw.startsWith("/") && !raw.contains('\n')) {
             val completeBuiltIn = SlashCommandRegistry.parse(raw, UserLanguage.ENGLISH, System.nanoTime()) != null
@@ -1314,6 +1330,7 @@ fun OryonApp(
         savedWorkflows = warm.workflows
         memoryCount = warm.memoryCount
         docPackCount = warm.docPackCount
+        skillCount = warm.skillCount
         edgeBearerToken = warm.bearerToken
         activeEmbedderLabel = warm.activeEmbedderLabel
         hasExternalEmbedder = warm.hasExternalEmbedder
@@ -1763,6 +1780,89 @@ fun OryonApp(
         }
     }
 
+    // Android SAF picker for portable `.oryon-skill.json` packs
+    val skillPackPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument(),
+    ) { uri: Uri? ->
+        if (uri == null || isGenerating || isLoadingModel) return@rememberLauncherForActivityResult
+        scope.launch(Dispatchers.IO) {
+            runCatching {
+                val (_, bytes) = readDocumentPackBytes(
+                    context = context,
+                    uri = uri,
+                    maxBytes = OryonSkillScanner.MAX_RAW_JSON_BYTES + 1,
+                )
+                if (bytes.size > OryonSkillScanner.MAX_RAW_JSON_BYTES) {
+                    error("Skill file exceeds 16 KB security limit (${bytes.size} bytes).")
+                }
+                val rawJson = bytes.toString(Charsets.UTF_8)
+                rawJson to controller.skillRepository.importFromJson(rawJson, allowCaution = false)
+            }.onSuccess { (rawJson, report) ->
+                val updatedList = controller.skillRepository.listSkills()
+                withContext(Dispatchers.Main) {
+                    skillCount = updatedList.size
+                    SlashCommandRegistry.setCustomSkills(updatedList)
+                    when (report.verdict) {
+                        SkillScanVerdict.SAFE -> {
+                            Toast.makeText(
+                                context,
+                                "Imported skill \"${report.skill?.name}\" (${report.skill?.triggerCommand}) · SAFE",
+                                Toast.LENGTH_LONG,
+                            ).show()
+                        }
+                        SkillScanVerdict.BLOCKED -> {
+                            Toast.makeText(
+                                context,
+                                "Skill BLOCKED: ${report.findings.firstOrNull() ?: "security violation"}",
+                                Toast.LENGTH_LONG,
+                            ).show()
+                        }
+                        SkillScanVerdict.CAUTION -> {
+                            val findingsText = report.findings.joinToString("\n• ", prefix = "• ")
+                            Toast.makeText(
+                                context,
+                                "Skill CAUTION (${report.findings.firstOrNull() ?: "external action"}) — confirm to import",
+                                Toast.LENGTH_LONG,
+                            ).show()
+                            val confirmDeferred = CompletableDeferred<Boolean>()
+                            pendingPhoneAction = PendingPhoneAction(
+                                id = UUID.randomUUID().toString(),
+                                stepId = "skill-import-caution",
+                                action = "Import CAUTION skill (${report.skill?.triggerCommand ?: "custom"})",
+                                recipient = report.skill?.name ?: "Custom Skill",
+                                message = findingsText,
+                                risk = "CAUTION · External Confirm",
+                                deferred = confirmDeferred,
+                            )
+                            activeSheet = ActiveModalSheet.CONFIRM_PHONE_ACTION
+                            val approved = confirmDeferred.await()
+                            if (approved) {
+                                val confirmedReport = withContext(Dispatchers.IO) {
+                                    controller.skillRepository.importFromJson(rawJson, allowCaution = true)
+                                }
+                                val refreshed = withContext(Dispatchers.IO) {
+                                    controller.skillRepository.listSkills()
+                                }
+                                skillCount = refreshed.size
+                                SlashCommandRegistry.setCustomSkills(refreshed)
+                                val postMsg = if (confirmedReport.verdict == SkillScanVerdict.BLOCKED) {
+                                    "Skill BLOCKED: ${confirmedReport.findings.firstOrNull()}"
+                                } else {
+                                    "Imported CAUTION skill ${confirmedReport.skill?.triggerCommand}"
+                                }
+                                Toast.makeText(context, postMsg, Toast.LENGTH_LONG).show()
+                            }
+                        }
+                    }
+                }
+            }.onFailure { err ->
+                withContext(Dispatchers.Main) {
+                    Toast.makeText(context, err.message ?: "Failed importing skill pack", Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
+    }
+
     // Android SAF image picker (gallery/files)
     val imageGalleryPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument(),
@@ -1784,15 +1884,28 @@ fun OryonApp(
         }
     }
 
+    lateinit var submitVisionCheckPrompt: (String) -> Unit
+
     // Hardware camera photo capture via FileProvider
     val cameraCaptureLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.TakePicture(),
     ) { success: Boolean ->
         val rawPath = pendingCameraPhotoPath
         pendingCameraPhotoPath = null
+        val visionModeName = pendingVisionCheckModeName
+        val visionNote = pendingVisionExtraNote.orEmpty()
+        val visionLangName = pendingVisionLanguageName
+        pendingVisionCheckModeName = null
+        pendingVisionExtraNote = null
+        pendingVisionLanguageName = null
+        val hadVisionRequest = visionModeName != null
+
         val rawFile = rawPath?.let(::File)
         if (!success || rawFile == null || !rawFile.exists() || rawFile.length() == 0L) {
             rawFile?.delete()
+            if (hadVisionRequest) {
+                controller.cameraFrameBudgetGuard.release()
+            }
             return@rememberLauncherForActivityResult
         }
         scope.launch(Dispatchers.IO) {
@@ -1804,10 +1917,41 @@ fun OryonApp(
             }.onSuccess { attachment ->
                 withContext(Dispatchers.Main) {
                     pendingAttachment = attachment
-                    Toast.makeText(context, "Captured photo ready", Toast.LENGTH_SHORT).show()
+                    if (hadVisionRequest) {
+                        controller.cameraFrameBudgetGuard.release()
+                        val mode = VisionPromptBuilder.parseMode(visionModeName.orEmpty())
+                        val lang = visionLangName
+                            ?.let { runCatching { UserLanguage.valueOf(it) }.getOrNull() }
+                            ?: UserLanguage.ENGLISH
+                        val visionPrompt = VisionPromptBuilder.buildPrompt(
+                            mode = mode,
+                            language = lang,
+                            extraInstruction = visionNote,
+                        )
+                        if (activeRuntime == ActiveRuntime.LITERT_NPU &&
+                            liteRtCaps.supportsVision &&
+                            modelReady &&
+                            !isGenerating &&
+                            !isLoadingModel
+                        ) {
+                            submitVisionCheckPrompt(visionPrompt)
+                        } else {
+                            inputText = visionPrompt
+                            Toast.makeText(
+                                context,
+                                "Captured ${mode.name.lowercase(Locale.ROOT)} photo — load a vision .litertlm model to analyze",
+                                Toast.LENGTH_LONG,
+                            ).show()
+                        }
+                    } else {
+                        Toast.makeText(context, "Captured photo ready", Toast.LENGTH_SHORT).show()
+                    }
                 }
             }.onFailure { err ->
                 withContext(Dispatchers.Main) {
+                    if (hadVisionRequest) {
+                        controller.cameraFrameBudgetGuard.release()
+                    }
                     Toast.makeText(context, err.message ?: "Camera capture failed", Toast.LENGTH_SHORT).show()
                 }
             }
@@ -2047,6 +2191,19 @@ fun OryonApp(
         }
     }
 
+    fun launchCameraCaptureInternal(): Boolean {
+        val rawFile = createCameraCaptureFile(context)
+        pendingCameraPhotoPath = rawFile.absolutePath
+        val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", rawFile)
+        return runCatching { cameraCaptureLauncher.launch(uri) }
+            .onFailure { err ->
+                pendingCameraPhotoPath = null
+                rawFile.delete()
+                Toast.makeText(context, err.message ?: "Camera unavailable", Toast.LENGTH_SHORT).show()
+            }
+            .isSuccess
+    }
+
     fun launchCameraPhoto() {
         if (activeRuntime != ActiveRuntime.LITERT_NPU || !liteRtCaps.supportsVision) {
             Toast.makeText(
@@ -2056,15 +2213,7 @@ fun OryonApp(
             ).show()
             return
         }
-        val rawFile = createCameraCaptureFile(context)
-        pendingCameraPhotoPath = rawFile.absolutePath
-        val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", rawFile)
-        runCatching { cameraCaptureLauncher.launch(uri) }
-            .onFailure { err ->
-                pendingCameraPhotoPath = null
-                rawFile.delete()
-                Toast.makeText(context, err.message ?: "Camera unavailable", Toast.LENGTH_SHORT).show()
-            }
+        launchCameraCaptureInternal()
     }
 
     fun launchGalleryPicker() {
@@ -2268,6 +2417,221 @@ fun OryonApp(
             try {
                 npuEngine.setAgentListener(turnAgentListener)
                 val argsJson = org.json.JSONObject(spec.args)
+
+                if (spec.toolName == "model_import_validate") {
+                    val rawInput = spec.args["raw"].orEmpty()
+                    when (val parsed = ModelUrlValidator.parseAndValidate(rawInput)) {
+                        is ModelImportParseResult.Rejected -> {
+                            val rejectedReply = LanguageMirrorDetector.formatHardwareConfirmation(
+                                language = route.language,
+                                englishText = "Model import rejected (0 LLM tokens): ${parsed.reason}",
+                                hinglishText = "Model import reject kar diya gaya (0 LLM tokens): ${parsed.reason}",
+                                hindiText = "मॉडल आयात अस्वीकार किया गया (0 LLM टोकन): ${parsed.reason}",
+                            )
+                            val doneSteps = composeDirectSteps(
+                                RuntimeStep(
+                                    title = "Blocked · Untrusted Model URL",
+                                    detail = parsed.reason.take(90),
+                                    status = StepStatus.WAITING,
+                                ),
+                            )
+                            withContext(Dispatchers.Main) {
+                                if (generationEpoch.get() == myGenEpoch && replyIdx in messages.indices) {
+                                    messages[replyIdx] = messages[replyIdx].copy(
+                                        text = rejectedReply,
+                                        stats = "Router · ${route.latencyMs} ms · Blocked",
+                                        modelName = modelNameForTurn,
+                                        acceleratorName = acceleratorNameForTurn,
+                                        steps = doneSteps,
+                                    )
+                                    upsertActiveSession()
+                                }
+                            }
+                            return@launch
+                        }
+                        is ModelImportParseResult.Valid -> {
+                            val specModel = parsed.spec
+                            val approved = npuEngine.phoneTools.requestExternalActionConfirmation(
+                                action = "Verify & Download ${specModel.format.name}",
+                                target = specModel.fileName,
+                                detail = "Host: ${specModel.host}\nRepo: ${specModel.repoPath}\nSHA-256: ${specModel.expectedSha256 ?: "Not pinned in link"}",
+                            )
+                            val enqueuedId = if (approved) {
+                                withContext(Dispatchers.IO) {
+                                    runCatching {
+                                        val dm = context.getSystemService(Context.DOWNLOAD_SERVICE) as? DownloadManager
+                                            ?: return@runCatching null
+                                        val req = DownloadManager.Request(Uri.parse(specModel.downloadUrl))
+                                            .setTitle(specModel.displayName)
+                                            .setDescription("Oryon Hugging Face ${specModel.format.name} (${specModel.fileName})")
+                                            .setNotificationVisibility(
+                                                DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED,
+                                            )
+                                            .setAllowedOverMetered(true)
+                                            .setDestinationInExternalFilesDir(
+                                                context,
+                                                Environment.DIRECTORY_DOWNLOADS,
+                                                specModel.fileName,
+                                            )
+                                        dm.enqueue(req)
+                                    }.getOrNull()
+                                }
+                            } else {
+                                null
+                            }
+                            val cardText = formatVerifiedModelCard(
+                                validated = specModel,
+                                approved = approved,
+                                downloadId = enqueuedId,
+                                language = route.language,
+                            )
+                            val doneSteps = composeDirectSteps(
+                                RuntimeStep(
+                                    title = if (approved) "Verified · Model Import" else "Paused · Confirm Download",
+                                    detail = "${specModel.host} · ${specModel.fileName}",
+                                    status = if (approved) StepStatus.COMPLETED else StepStatus.WAITING,
+                                ),
+                            )
+                            withContext(Dispatchers.Main) {
+                                if (generationEpoch.get() == myGenEpoch && replyIdx in messages.indices) {
+                                    messages[replyIdx] = messages[replyIdx].copy(
+                                        text = cardText,
+                                        stats = "Model Validator · ${route.latencyMs} ms · 0 tok",
+                                        modelName = modelNameForTurn,
+                                        acceleratorName = acceleratorNameForTurn,
+                                        steps = doneSteps,
+                                    )
+                                    upsertActiveSession()
+                                }
+                            }
+                            return@launch
+                        }
+                    }
+                }
+
+                if (spec.toolName == "camera_vision_check") {
+                    val modeArg = spec.args["mode"].orEmpty()
+                    val noteArg = spec.args["note"].orEmpty()
+                    val mode = VisionPromptBuilder.parseMode(modeArg)
+                    val budget = thermalConductor.currentBudget()
+                    val budgetDecision = controller.cameraFrameBudgetGuard.tryAcquire(
+                        nowMs = System.currentTimeMillis(),
+                        isGenerating = false,
+                        thermalThrottled = thermalThrottled || !budget.allowHeavyLlmTurn,
+                        isWarm = budget.tier == SiliconThermalTier.WARM || budget.tier == SiliconThermalTier.THROTTLED,
+                    )
+                    if (!budgetDecision.allowed) {
+                        val guardMsg = LanguageMirrorDetector.formatHardwareConfirmation(
+                            language = route.language,
+                            englishText = "Camera vision check paused (0 tok): ${budgetDecision.reason}",
+                            hinglishText = "Camera vision check abhi ruka hai (0 tok): ${budgetDecision.reason}",
+                            hindiText = "कैमरा विज़न जाँच रोकी गई (0 tok): ${budgetDecision.reason}",
+                        )
+                        val doneSteps = composeDirectSteps(
+                            RuntimeStep(
+                                title = "Vision Guard · Paused",
+                                detail = budgetDecision.reason,
+                                status = StepStatus.WAITING,
+                            ),
+                        )
+                        withContext(Dispatchers.Main) {
+                            if (generationEpoch.get() == myGenEpoch && replyIdx in messages.indices) {
+                                messages[replyIdx] = messages[replyIdx].copy(
+                                    text = guardMsg,
+                                    stats = "Vision Guard · ${route.latencyMs} ms · 0 tok",
+                                    modelName = modelNameForTurn,
+                                    acceleratorName = acceleratorNameForTurn,
+                                    steps = doneSteps,
+                                )
+                                upsertActiveSession()
+                            }
+                        }
+                        return@launch
+                    }
+
+                    val launched = withContext(Dispatchers.Main) {
+                        pendingVisionCheckModeName = mode.name
+                        pendingVisionExtraNote = noteArg
+                        pendingVisionLanguageName = route.language.name
+                        val started = launchCameraCaptureInternal()
+                        if (!started) {
+                            pendingVisionCheckModeName = null
+                            pendingVisionExtraNote = null
+                            pendingVisionLanguageName = null
+                            controller.cameraFrameBudgetGuard.release()
+                        }
+                        started
+                    }
+                    val statusMsg = if (launched) {
+                        LanguageMirrorDetector.formatHardwareConfirmation(
+                            language = route.language,
+                            englishText = "Camera opened for **${mode.name.lowercase(Locale.ROOT)}** check. Capture a frame to inspect locally.",
+                            hinglishText = "**${mode.name.lowercase(Locale.ROOT)}** check ke liye camera khul gaya hai. Frame capture karein.",
+                            hindiText = "**${mode.name.lowercase(Locale.ROOT)}** जाँच के लिए कैमरा खोला गया है। स्थानीय विश्लेषण के लिए फ़ोटो लें।",
+                        )
+                    } else {
+                        LanguageMirrorDetector.formatHardwareConfirmation(
+                            language = route.language,
+                            englishText = "Unable to launch camera for vision check.",
+                            hinglishText = "Camera vision check ke liye start nahi ho paya.",
+                            hindiText = "विज़न जाँच के लिए कैमरा शुरू नहीं हो सका।",
+                        )
+                    }
+                    val doneSteps = composeDirectSteps(
+                        RuntimeStep(
+                            title = if (launched) "Vision Check · Camera Ready" else "Camera Unavailable",
+                            detail = "${mode.name} · thermal-guarded",
+                            status = if (launched) StepStatus.COMPLETED else StepStatus.WAITING,
+                        ),
+                    )
+                    withContext(Dispatchers.Main) {
+                        if (generationEpoch.get() == myGenEpoch && replyIdx in messages.indices) {
+                            messages[replyIdx] = messages[replyIdx].copy(
+                                text = statusMsg,
+                                stats = "Vision Guard · ${route.latencyMs} ms · 0 tok",
+                                modelName = modelNameForTurn,
+                                acceleratorName = acceleratorNameForTurn,
+                                steps = doneSteps,
+                            )
+                            upsertActiveSession()
+                        }
+                    }
+                    return@launch
+                }
+
+                if (spec.toolName == "skill_manage") {
+                    val (skillReply, ok) = executeSkillManageDirectCommand(
+                        spec = spec,
+                        language = route.language,
+                        skillRepository = controller.skillRepository,
+                    )
+                    val refreshedSkills = controller.skillRepository.listSkills()
+                    if (generationEpoch.get() != myGenEpoch || !isActive) return@launch
+                    val doneSteps = composeDirectSteps(
+                        RuntimeStep(
+                            title = if (ok) "Verified · Custom Skills" else "Skills Notice",
+                            detail = "ML-KEM-768 PQC · 0 LLM tokens",
+                            status = if (ok) StepStatus.COMPLETED else StepStatus.WAITING,
+                        ),
+                    )
+                    withContext(Dispatchers.Main) {
+                        if (generationEpoch.get() != myGenEpoch) return@withContext
+                        skillCount = refreshedSkills.size
+                        SlashCommandRegistry.setCustomSkills(refreshedSkills)
+                        if (replyIdx in messages.indices) {
+                            messages[replyIdx] = messages[replyIdx].copy(
+                                text = skillReply,
+                                stats = "Skills · ${route.latencyMs} ms · 0 tok",
+                                modelName = if (modelReady) loadedModelFileName else "Oryon Skills",
+                                acceleratorName = "ML-KEM-768 · 0 tok",
+                                steps = doneSteps,
+                            )
+                            runCatching { listState.animateScrollToItem(replyIdx) }
+                        }
+                        upsertActiveSession()
+                    }
+                    return@launch
+                }
 
                 if (route.riskLevel == ActionRiskLevel.EXTERNAL_CONFIRM &&
                     !npuEngine.phoneTools.hasBuiltInConfirmationGate(spec.toolName)
@@ -4133,12 +4497,35 @@ fun OryonApp(
         }
 
         scope.launch {
+            var matchedCustomSkill: OryonSkillDefinition? = null
+            var customSkillArg = ""
             val route: DecisionRouteResult? = if (attached == null && !fromProcessText) {
-                withContext(Dispatchers.Default) {
-                    neuralOsRouter.route(
-                        rawInput = displayPrompt,
-                        agentModeEnabled = toolsEnabled,
-                    )
+                if (displayPrompt.startsWith("/")) {
+                    val cmdToken = displayPrompt.substringBefore(' ').trim().lowercase(Locale.ROOT)
+                    val isBuiltInSlash = SlashCommandRegistry.parse(
+                        displayPrompt,
+                        LanguageMirrorDetector.detect(displayPrompt),
+                        System.nanoTime(),
+                    ) != null
+                    if (!isBuiltInSlash && SlashCommandRegistry.findWorkflowBySlash(displayPrompt) == null) {
+                        val hit = withContext(Dispatchers.IO) {
+                            controller.skillRepository.findByTrigger(cmdToken)
+                        }
+                        if (hit != null) {
+                            matchedCustomSkill = hit
+                            customSkillArg = displayPrompt.drop(cmdToken.length).trim()
+                        }
+                    }
+                }
+                if (matchedCustomSkill != null) {
+                    null
+                } else {
+                    withContext(Dispatchers.Default) {
+                        neuralOsRouter.route(
+                            rawInput = displayPrompt,
+                            agentModeEnabled = toolsEnabled,
+                        )
+                    }
                 }
             } else {
                 null
@@ -4292,13 +4679,30 @@ fun OryonApp(
             } else {
                 null
             }
+            val basePromptForTurn = matchedCustomSkill?.let { skill ->
+                OryonSkillScanner.renderPrompt(skill, customSkillArg)
+            } ?: modelPrompt
             val combinedRagPrefix = listOfNotNull(ragContext, docsRagContext).joinToString("\n\n")
             val effectiveModelPrompt = if (combinedRagPrefix.isNotEmpty()) {
-                "$combinedRagPrefix\n\nUser request:\n$modelPrompt"
+                "$combinedRagPrefix\n\nUser request:\n$basePromptForTurn"
             } else {
-                modelPrompt
+                basePromptForTurn
             }
-            val extraInitialSteps = listOfNotNull(thermalNoticeStep, compressionStep, memoryRecallStep, docsRecallStep)
+            val customSkillStep = matchedCustomSkill?.let { skill ->
+                RuntimeStep(
+                    id = "skill-${skill.id}",
+                    title = "Skill · ${skill.triggerCommand}",
+                    detail = "${skill.name} · PQC-scanned",
+                    status = StepStatus.COMPLETED,
+                )
+            }
+            val extraInitialSteps = listOfNotNull(
+                thermalNoticeStep,
+                compressionStep,
+                customSkillStep,
+                memoryRecallStep,
+                docsRecallStep,
+            )
             val initialSteps = when {
                 isCompiledMacro -> buildList {
                     if (routerStep != null) add(routerStep)
@@ -4398,6 +4802,7 @@ fun OryonApp(
     }
 
     submitLiveVoicePrompt = { spoken -> sendPrompt(overridePrompt = spoken) }
+    submitVisionCheckPrompt = { prompt -> sendPrompt(overridePrompt = prompt) }
 
     fun clearChatAndConversation(allowDuringModelLoad: Boolean = false) {
         if (isGenerating || (!allowDuringModelLoad && isLoadingModel)) return
@@ -4768,7 +5173,7 @@ fun OryonApp(
                                         SlashCommandPopup(
                                             suggestions = slashSuggestions,
                                             onSelect = { spec ->
-                                                inputText = if (spec.command in setOf("/status", "/device", "/screen", "/read", "/eyes", "/vision", "/docs", "/live", "/scribe")) {
+                                                inputText = if (spec.command in setOf("/status", "/device", "/screen", "/read", "/eyes", "/vision", "/docs", "/live", "/scribe", "/scan", "/skills")) {
                                                     spec.command
                                                 } else {
                                                     "${spec.command} "
@@ -4953,6 +5358,7 @@ fun OryonApp(
                                 accessibilityEnabled = accessibilityEnabled,
                                 memoryCount = memoryCount,
                                 docPackCount = docPackCount,
+                                skillCount = skillCount,
                                 notificationIndexingEnabled = notificationIndexingEnabled,
                                 notificationListenerGranted = notificationListenerGranted,
                                 activeEmbedderLabel = activeEmbedderLabel,
@@ -5000,6 +5406,11 @@ fun OryonApp(
                                 onImportDocPack = {
                                     docPackPicker.launch(
                                         arrayOf("application/pdf", "text/plain", "text/markdown", "*/*"),
+                                    )
+                                },
+                                onImportSkill = {
+                                    skillPackPicker.launch(
+                                        arrayOf("application/json", "*/*"),
                                     )
                                 },
                                 edgeServerRunning = edgeServerRunning,
@@ -6029,4 +6440,94 @@ private tailrec fun findActivityFromContext(context: Context): Activity? = when 
     is Activity -> context
     is ContextWrapper -> findActivityFromContext(context.baseContext)
     else -> null
+}
+
+private fun formatVerifiedModelCard(
+    validated: ValidatedModelImport,
+    approved: Boolean,
+    downloadId: Long?,
+    language: UserLanguage,
+): String {
+    val formatExt = if (validated.format == ModelPackageFormat.GGUF) ".gguf" else ".litertlm"
+    val shaLine = validated.expectedSha256 ?: "Not provided in link (verify manually after download)"
+    val statusLine = when {
+        !approved -> LanguageMirrorDetector.formatHardwareConfirmation(
+            language = language,
+            englishText = "Confirmation declined — verified URL not downloaded automatically.",
+            hinglishText = "Confirmation nahi mila — download shuru nahi kiya gaya.",
+            hindiText = "स्वीकृति नहीं मिली — डाउनलोड प्रारंभ नहीं किया गया।",
+        )
+        downloadId != null -> LanguageMirrorDetector.formatHardwareConfirmation(
+            language = language,
+            englishText = "Download queued via Android DownloadManager (ID #$downloadId).",
+            hinglishText = "Android DownloadManager ke zariye download shuru kar diya gaya (ID #$downloadId).",
+            hindiText = "Android DownloadManager के माध्यम से डाउनलोड कतार में जोड़ा गया (ID #$downloadId)।",
+        )
+        else -> LanguageMirrorDetector.formatHardwareConfirmation(
+            language = language,
+            englishText = "Verified and approved. Open link below in browser to download:",
+            hinglishText = "Link verify aur approve ho gaya hai. Download karne ke liye link kholen:",
+            hindiText = "सत्यापित और स्वीकृत। डाउनलोड करने के लिए नीचे दिए लिंक को खोलें:",
+        )
+    }
+    return buildString {
+        appendLine("**Verified Model Package**")
+        appendLine("- **Repo**: `${validated.repoPath}`")
+        appendLine("- **Filename**: `${validated.fileName}` (`$formatExt`)")
+        appendLine("- **HTTPS Host**: `${validated.host}`")
+        appendLine("- **SHA-256**: `$shaLine`")
+        appendLine("- **URL**: ${validated.downloadUrl}")
+        appendLine()
+        append(statusLine)
+    }
+}
+
+private suspend fun executeSkillManageDirectCommand(
+    spec: ToolDispatchSpec,
+    language: UserLanguage,
+    skillRepository: OryonSkillRepository,
+): Pair<String, Boolean> {
+    val action = spec.args["action"].orEmpty()
+    return if (action == "remove") {
+        val targetId = spec.args["id"].orEmpty().trim()
+        val removed = skillRepository.removeSkill(targetId)
+        if (removed) {
+            LanguageMirrorDetector.formatHardwareConfirmation(
+                language = language,
+                englishText = "Removed custom skill `$targetId` from PQC vault.",
+                hinglishText = "Custom skill `$targetId` ko PQC vault se hata diya gaya.",
+                hindiText = "कस्टम स्किल `$targetId` को PQC वॉल्ट से हटा दिया गया।",
+            ) to true
+        } else {
+            LanguageMirrorDetector.formatHardwareConfirmation(
+                language = language,
+                englishText = "No custom skill found matching `$targetId`.",
+                hinglishText = "`$targetId` naam ki koi custom skill nahi mili.",
+                hindiText = "`$targetId` से मेल खाने वाली कोई कस्टम स्किल नहीं मिली।",
+            ) to false
+        }
+    } else {
+        val list = skillRepository.listSkills()
+        if (list.isEmpty()) {
+            LanguageMirrorDetector.formatHardwareConfirmation(
+                language = language,
+                englishText = "No custom `.oryon-skill.json` skills imported yet. Import one in **Comfort & access -> Import Skill**.",
+                hinglishText = "Abhi koi custom `.oryon-skill.json` skill import nahi hai. **Comfort & access -> Import Skill** se add karein.",
+                hindiText = "अभी तक कोई कस्टम `.oryon-skill.json` स्किल आयात नहीं की गई है। **Comfort & access -> Import Skill** से जोड़ें।",
+            ) to true
+        } else {
+            val header = LanguageMirrorDetector.formatHardwareConfirmation(
+                language = language,
+                englishText = "**Imported PQC Skills (${list.size})**",
+                hinglishText = "**Imported PQC Skills (${list.size})**",
+                hindiText = "**आयातित PQC स्किल्स (${list.size})**",
+            )
+            val rows = list.joinToString("\n") { s ->
+                val badge = if (s.riskLevel == ActionRiskLevel.EXTERNAL_CONFIRM) "CAUTION" else "SAFE"
+                val desc = s.description.ifBlank { "Local custom prompt" }
+                "- `${s.triggerCommand}` · **${s.name}** (`${s.id}`) · [$badge] — $desc"
+            }
+            "$header\n$rows\n\nUse `/skills remove <id>` to delete." to true
+        }
+    }
 }

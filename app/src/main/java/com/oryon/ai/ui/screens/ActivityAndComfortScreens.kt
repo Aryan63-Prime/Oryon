@@ -641,6 +641,7 @@ fun ComfortAndAccessScreen(
     accessibilityEnabled: Boolean,
     memoryCount: Int,
     docPackCount: Int = 0,
+    skillCount: Int = 0,
     notificationIndexingEnabled: Boolean,
     notificationListenerGranted: Boolean,
     activeEmbedderLabel: String = "Deterministic 256d (Default)",
@@ -650,6 +651,7 @@ fun ComfortAndAccessScreen(
     onResetEmbedderToDefault: () -> Unit = {},
     onReindexMemories: () -> Unit = {},
     onImportDocPack: () -> Unit = {},
+    onImportSkill: () -> Unit = {},
     edgeServerRunning: Boolean,
     edgeServerPort: Int,
     edgeAllowLan: Boolean,
@@ -1088,6 +1090,41 @@ fun ComfortAndAccessScreen(
                         }
                         Text(
                             text = "$docPackCount packs",
+                            color = OryonColors.Muted,
+                            fontSize = 11.sp,
+                            fontFamily = FontFamily.Monospace,
+                        )
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(40.dp)
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(OryonColors.Card)
+                                .border(
+                                    BorderStroke(1.dp, accentColor.copy(alpha = 0.45f)),
+                                    RoundedCornerShape(14.dp),
+                                )
+                                .clickable(onClick = onImportSkill),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = "Import Skill (.oryon-skill.json)",
+                                color = accentColor,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Medium,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        Text(
+                            text = "$skillCount skills",
                             color = OryonColors.Muted,
                             fontSize = 11.sp,
                             fontFamily = FontFamily.Monospace,

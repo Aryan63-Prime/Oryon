@@ -8,6 +8,8 @@ import com.oryon.ai.agent.CalibratedEmbeddingDecisionScorer
 import com.oryon.ai.agent.CompiledWorkflow
 import com.oryon.ai.agent.NeuralOsRouter
 import com.oryon.ai.agent.OryonDecisionEngine
+import com.oryon.ai.agent.OryonSkillDefinition
+import com.oryon.ai.agent.OryonSkillRepository
 import com.oryon.ai.agent.SlashCommandRegistry
 import com.oryon.ai.agent.WorkflowStore
 import com.oryon.ai.crypto.OryonPqcEnvelopeCipher
@@ -21,16 +23,20 @@ import com.oryon.ai.memory.SwappableEmbeddingProvider
 import com.oryon.ai.server.EdgeServerAuth
 import com.oryon.ai.server.LocalEdgeServer
 import com.oryon.ai.ui.components.ChatSession
+import com.oryon.ai.vision.CameraFrameBudgetGuard
 import com.oryon.ai.voice.OryonOfflineStt
 import com.oryon.ai.voice.OryonOfflineTts
 import kotlinx.coroutines.CoroutineScope
 import org.json.JSONObject
+import java.io.File
 
 data class RuntimeWarmupState(
     val sessions: List<ChatSession>,
     val workflows: List<CompiledWorkflow>,
+    val customSkills: List<OryonSkillDefinition> = emptyList(),
     val memoryCount: Int,
     val docPackCount: Int,
+    val skillCount: Int = 0,
     val bearerToken: String,
     val activeEmbedderLabel: String,
     val hasExternalEmbedder: Boolean,
@@ -66,6 +72,11 @@ class OryonRuntimeController(
 
     val decisionEngine: OryonDecisionEngine = OryonDecisionEngine(secondBrainEmbedder)
     val thinkingEscalator: AdaptiveThinkingEscalator = AdaptiveThinkingEscalator(decisionEngine)
+    val cameraFrameBudgetGuard: CameraFrameBudgetGuard = CameraFrameBudgetGuard()
+    val skillRepository: OryonSkillRepository = OryonSkillRepository(
+        storeFile = File(appContext.filesDir, "skills.pq.enc"),
+        pqcCipher = pqcCipher,
+    )
 
     val neuralOsRouter: NeuralOsRouter = NeuralOsRouter(
         neuralScorer = CalibratedEmbeddingDecisionScorer(secondBrainEmbedder),
@@ -110,6 +121,8 @@ class OryonRuntimeController(
         val loadedSessions = chatSessionStore.load(appContext, pqcFileStore)
         val loadedWorkflows = workflowStore.loadAll(appContext, pqcFileStore)
         SlashCommandRegistry.setCompiledWorkflows(loadedWorkflows)
+        val loadedSkills = skillRepository.listSkills()
+        SlashCommandRegistry.setCustomSkills(loadedSkills)
         val memCount = secondBrain.count()
         val packCount = documentPacks.count()
         SecondBrainRuntime.restoreSavedEmbedderIfNeeded(appContext)
@@ -117,8 +130,10 @@ class OryonRuntimeController(
         return RuntimeWarmupState(
             sessions = loadedSessions,
             workflows = loadedWorkflows,
+            customSkills = loadedSkills,
             memoryCount = memCount,
             docPackCount = packCount,
+            skillCount = loadedSkills.size,
             bearerToken = localEdgeServer.bearerToken,
             activeEmbedderLabel = secondBrainEmbedder.activeLabel,
             hasExternalEmbedder = secondBrainEmbedder.isExternalActive,

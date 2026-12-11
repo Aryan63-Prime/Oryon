@@ -25,42 +25,62 @@ class OryonOfflineTts(context: Context) {
     @Volatile
     private var ready: Boolean = false
 
+    private val pendingQueue = PendingUtteranceQueue()
+
     private val _isSpeaking = MutableStateFlow(false)
     val isSpeaking: StateFlow<Boolean> = _isSpeaking.asStateFlow()
 
     fun ensureInitialized(onReady: (() -> Unit)? = null) {
+        var alreadyReady = false
         synchronized(lock) {
             if (tts != null) {
-                if (ready) onReady?.invoke()
-                return
-            }
-            tts = TextToSpeech(appCtx) { status ->
-                val ok = status == TextToSpeech.SUCCESS
-                ready = ok
-                if (ok) {
-                    tts?.setOnUtteranceProgressListener(
-                        object : UtteranceProgressListener() {
-                            override fun onStart(utteranceId: String?) {
-                                _isSpeaking.value = true
-                            }
+                alreadyReady = ready
+            } else {
+                var created: TextToSpeech? = null
+                created = TextToSpeech(appCtx) { status ->
+                    val ok = status == TextToSpeech.SUCCESS
+                    val (engineToSpeak, drained) = synchronized(lock) {
+                        val activeEngine = tts ?: created
+                        ready = ok && activeEngine != null
+                        if (ready && activeEngine != null) {
+                            activeEngine.setOnUtteranceProgressListener(
+                                object : UtteranceProgressListener() {
+                                    override fun onStart(utteranceId: String?) {
+                                        _isSpeaking.value = true
+                                    }
 
-                            override fun onDone(utteranceId: String?) {
-                                _isSpeaking.value = tts?.isSpeaking == true
-                            }
+                                    override fun onDone(utteranceId: String?) {
+                                        _isSpeaking.value = tts?.isSpeaking == true
+                                    }
 
-                            @Deprecated("Deprecated in Android SDK")
-                            override fun onError(utteranceId: String?) {
-                                _isSpeaking.value = false
-                            }
+                                    @Deprecated("Deprecated in Android SDK")
+                                    override fun onError(utteranceId: String?) {
+                                        _isSpeaking.value = false
+                                    }
 
-                            override fun onError(utteranceId: String?, errorCode: Int) {
-                                _isSpeaking.value = false
-                            }
-                        },
-                    )
-                    onReady?.invoke()
+                                    override fun onError(utteranceId: String?, errorCode: Int) {
+                                        _isSpeaking.value = false
+                                    }
+                                },
+                            )
+                            activeEngine to pendingQueue.drainAll()
+                        } else {
+                            pendingQueue.clear()
+                            null to emptyList()
+                        }
+                    }
+                    if (engineToSpeak != null) {
+                        drained.forEach { queued ->
+                            speakNow(engineToSpeak, queued.text, queued.language, queued.flushQueue)
+                        }
+                        onReady?.invoke()
+                    }
                 }
+                tts = created
             }
+        }
+        if (alreadyReady) {
+            onReady?.invoke()
         }
     }
 
@@ -68,9 +88,25 @@ class OryonOfflineTts(context: Context) {
         val clean = StreamingSentenceBuffer.sanitizeForSpeech(text)
         if (clean.isEmpty()) return
         ensureInitialized()
-        val engine = tts ?: return
-        if (!ready) return
+        val engine = synchronized(lock) {
+            val active = tts
+            if (!ready || active == null) {
+                pendingQueue.enqueue(PendingUtterance(clean, language, flushQueue))
+                null
+            } else {
+                active
+            }
+        } ?: return
 
+        speakNow(engine, clean, language, flushQueue)
+    }
+
+    private fun speakNow(
+        engine: TextToSpeech,
+        clean: String,
+        language: UserLanguage,
+        flushQueue: Boolean,
+    ) {
         val targetLocale = localeFor(language)
         runCatching {
             val res = engine.setLanguage(targetLocale)
@@ -93,12 +129,17 @@ class OryonOfflineTts(context: Context) {
     }
 
     fun stopImmediately() {
-        runCatching { tts?.stop() }
+        val engine = synchronized(lock) {
+            pendingQueue.clear()
+            tts
+        }
+        runCatching { engine?.stop() }
         _isSpeaking.value = false
     }
 
     fun shutdown() {
         synchronized(lock) {
+            pendingQueue.clear()
             runCatching { tts?.stop() }
             runCatching { tts?.shutdown() }
             tts = null
@@ -116,4 +157,42 @@ class OryonOfflineTts(context: Context) {
             UserLanguage.ENGLISH -> Locale.US
         }
     }
+}
+
+data class PendingUtterance(
+    val text: String,
+    val language: UserLanguage,
+    val flushQueue: Boolean,
+)
+
+/**
+ * Bounded FIFO queue preserving speech chunks emitted before Android's TextToSpeech
+ * service completes asynchronous cold-start initialization.
+ */
+class PendingUtteranceQueue(private val maxSize: Int = 8) {
+    private val queue = ArrayDeque<PendingUtterance>()
+
+    fun enqueue(utterance: PendingUtterance) {
+        if (maxSize <= 0) return
+        if (utterance.flushQueue) {
+            queue.clear()
+        }
+        while (queue.size >= maxSize) {
+            queue.removeFirst()
+        }
+        queue.addLast(utterance)
+    }
+
+    fun drainAll(): List<PendingUtterance> {
+        if (queue.isEmpty()) return emptyList()
+        val snapshot = queue.toList()
+        queue.clear()
+        return snapshot
+    }
+
+    fun clear() {
+        queue.clear()
+    }
+
+    fun size(): Int = queue.size
 }
