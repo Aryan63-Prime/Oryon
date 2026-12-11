@@ -135,6 +135,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import org.json.JSONObject
 import java.io.File
 import java.util.Locale
 import java.util.UUID
@@ -153,7 +154,7 @@ private enum class AppScreen {
     COMFORT,
 }
 
-private data class CachedModelSpec(
+internal data class CachedModelSpec(
     val isLiteRt: Boolean,
     val modelPath: String,
     val tokenizerPath: String,
@@ -175,6 +176,7 @@ private const val PREFS_NAME = "oryon_ui_prefs"
 private const val KEY_REDUCE_MOTION = "reduce_motion"
 private const val KEY_REDUCE_TRANSPARENCY = "reduce_transparency"
 private const val KEY_RECEIPTS = "activity_receipts_json"
+private const val KEY_LAST_MODEL_SPEC = "last_loaded_model_spec_json"
 
 private const val MAX_PROCESS_TEXT_CHARS = 16 * 1024
 
@@ -264,6 +266,7 @@ fun OryonApp(
     var isGgufModel by remember { mutableStateOf(false) }
     var liteRtCaps by remember { mutableStateOf(LiteRtModelCapabilities()) }
     var lastLoadedSpec by remember { mutableStateOf<CachedModelSpec?>(null) }
+    var startupLoadCompleted by remember { mutableStateOf(false) }
 
     // Inference configuration state
     var threads by remember { mutableIntStateOf(6) }
@@ -687,7 +690,10 @@ fun OryonApp(
         selectedBackend = 0
         isGgufModel = false
         liteRtCaps = LiteRtModelCapabilities()
-        if (!keepLastSpec) lastLoadedSpec = null
+        if (!keepLastSpec) {
+            lastLoadedSpec = null
+            clearLastLoadedModelSpec(context)
+        }
         hardwareBadge = "Standby"
         statusText = reason
         isLoadingModel = false
@@ -749,7 +755,7 @@ fun OryonApp(
                     loadedModelTitle = cleanTitle
                     loadedModelFormatLabel =
                         "$sizeLabel · ${loadRes.configuredMaxTokens} ctx · ${loadRes.activeBackend.shortName}"
-                    lastLoadedSpec = CachedModelSpec(
+                    val spec = CachedModelSpec(
                         isLiteRt = true,
                         modelPath = modelPath,
                         tokenizerPath = "",
@@ -762,6 +768,8 @@ fun OryonApp(
                         preferredLiteRtMode = loadRes.activeBackend,
                         preferredRustMode = 0,
                     )
+                    lastLoadedSpec = spec
+                    saveLastLoadedModelSpec(context, spec)
                     statusText = if (loadRes.fallbackNote != null) {
                         "${loadRes.activeBackend.chipTitle} (${loadRes.fallbackNote}) · warm-up ${loadRes.warmUpMs}ms"
                     } else {
@@ -916,7 +924,7 @@ fun OryonApp(
                         loadedModelTitle = cleanTitle
                         loadedModelFormatLabel = "$sizeLabel · ${if (isGguf) "GGUF" else "ORYN"} · $maxCtx ctx"
                         statusText = OryonEngine.nativeModelInfo(h) ?: "$cleanTitle loaded"
-                        lastLoadedSpec = CachedModelSpec(
+                        val spec = CachedModelSpec(
                             isLiteRt = false,
                             modelPath = modelPath,
                             tokenizerPath = tokenizerPath,
@@ -929,6 +937,8 @@ fun OryonApp(
                             preferredLiteRtMode = null,
                             preferredRustMode = resolvedMode,
                         )
+                        lastLoadedSpec = spec
+                        saveLastLoadedModelSpec(context, spec)
                         engineLifecycleState = EngineLifecycleState.READY
                         loadErrorMessage = null
                     } else {
@@ -1095,19 +1105,11 @@ fun OryonApp(
 
             @Suppress("DEPRECATION") // TRIM_MEMORY_RUNNING_CRITICAL / COMPLETE / MODERATE remain dispatched below API 35 behavior shifts.
             override fun onTrimMemory(level: Int) {
-                val underCriticalForegroundPressure = level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL && run {
-                    val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
-                    if (am != null) {
-                        val memInfo = ActivityManager.MemoryInfo()
-                        am.getMemoryInfo(memInfo)
-                        memInfo.lowMemory || memInfo.availMem <= memInfo.threshold.coerceAtLeast(640L * 1024L * 1024L)
-                    } else {
-                        true
-                    }
-                }
-                val underPressure = underCriticalForegroundPressure ||
+                val criticalMem = isSystemMemoryCriticallyLow(context)
+                val underPressure =
+                    (level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL && criticalMem) ||
                     level == ComponentCallbacks2.TRIM_MEMORY_COMPLETE ||
-                    (level >= ComponentCallbacks2.TRIM_MEMORY_MODERATE && !latestIsGenerating)
+                    (level >= ComponentCallbacks2.TRIM_MEMORY_MODERATE && !latestIsGenerating && criticalMem)
                 if (underPressure && latestModelReady) {
                     releaseActiveRuntimeAsync("Model unloaded under Android memory pressure")
                 }
@@ -1139,6 +1141,15 @@ fun OryonApp(
                     idleUnloadJob = null
                     powerManager?.currentThermalStatus?.let { thermalStatus = it }
                     deviceTelemetry = queryDeviceTelemetry(context)
+                    if (startupLoadCompleted &&
+                        activeRuntime == ActiveRuntime.NONE &&
+                        !latestIsLoading &&
+                        !latestIsGenerating &&
+                        loadErrorMessage == null &&
+                        lastLoadedSpec != null
+                    ) {
+                        reloadLastModel()
+                    }
                 }
                 Lifecycle.Event.ON_RESUME -> {
                     accessibilityEnabled = OryonAccessibilityService.isServiceEnabled(context)
@@ -1218,7 +1229,8 @@ fun OryonApp(
         memoryCount = secondBrainRepository.count()
     }
 
-    // Load bundled micro-checkpoint on first launch so app works immediately offline
+    // Auto-restore the user's last loaded external model (.litertlm / .gguf) if present,
+    // falling back cleanly to the bundled micro-checkpoint so the app always opens ready.
     LaunchedEffect(Unit) {
         val myEpoch = loadEpoch.incrementAndGet()
         isLoadingModel = true
@@ -1226,6 +1238,73 @@ fun OryonApp(
         loadErrorMessage = null
         var h = 0L
         try {
+            val savedSpec = withContext(Dispatchers.IO) {
+                loadLastLoadedModelSpec(context) ?: resolveLegacyImportedLiteRtSpec(context)
+            }
+            if (savedSpec != null &&
+                savedSpec.modelFileName != "oryon_micro_q8.bin" &&
+                File(savedSpec.modelPath).let { it.exists() && it.length() > 0L }
+            ) {
+                if (savedSpec.isLiteRt) {
+                    val targetMode = savedSpec.preferredLiteRtMode ?: LiteRtBackendMode.NPU
+                    loadedModelTitle = savedSpec.displayTitle
+                    loadedModelFileName = savedSpec.modelFileName
+                    selectedBackend = targetMode.uiCode
+                    hardwareBadge = "Preparing ${targetMode.shortName}"
+                    statusText = "Restoring ${savedSpec.displayTitle}..."
+                    val cfgSnapshot = currentInferenceConfig()
+                    val threadsSnapshot = threads
+                    withContext(Dispatchers.IO) {
+                        loadLiteRtSuspending(
+                            myEpoch = myEpoch,
+                            modelPath = savedSpec.modelPath,
+                            cleanTitle = savedSpec.displayTitle,
+                            modelFileName = savedSpec.modelFileName,
+                            sizeLabel = savedSpec.sizeLabel,
+                            cacheKey = savedSpec.cacheKey,
+                            preferredMode = savedSpec.preferredLiteRtMode,
+                            cfg = cfgSnapshot,
+                            targetThreads = threadsSnapshot,
+                            prevHandleSnapshot = 0L,
+                        )
+                    }
+                    if (loadEpoch.get() != myEpoch || activeRuntime == ActiveRuntime.LITERT_NPU) {
+                        return@LaunchedEffect
+                    }
+                } else {
+                    val tokReady = savedSpec.isGguf || File(savedSpec.tokenizerPath).exists()
+                    if (tokReady) {
+                        loadedModelTitle = savedSpec.displayTitle
+                        loadedModelFileName = savedSpec.modelFileName
+                        selectedBackend = if (savedSpec.preferredRustMode in 1..2) savedSpec.preferredRustMode else 2
+                        hardwareBadge = "Preparing runtime"
+                        statusText = "Restoring ${savedSpec.displayTitle}..."
+                        withContext(Dispatchers.IO) {
+                            loadRustSuspending(
+                                myEpoch = myEpoch,
+                                modelPath = savedSpec.modelPath,
+                                tokenizerPath = savedSpec.tokenizerPath,
+                                cleanTitle = savedSpec.displayTitle,
+                                modelFileName = savedSpec.modelFileName,
+                                sizeLabel = savedSpec.sizeLabel,
+                                isGguf = savedSpec.isGguf,
+                                maxCtx = savedSpec.maxCtx,
+                                cacheKey = savedSpec.cacheKey,
+                                desiredMode = savedSpec.preferredRustMode,
+                                prevHandleSnapshot = 0L,
+                            )
+                        }
+                        if (loadEpoch.get() != myEpoch || activeRuntime == ActiveRuntime.RUST_JNI) {
+                            return@LaunchedEffect
+                        }
+                    }
+                }
+                if (loadEpoch.get() == myEpoch) {
+                    clearLastLoadedModelSpec(context)
+                    loadErrorMessage = null
+                }
+            }
+
             val loaded = withContext(Dispatchers.IO) {
                 runtimeMutex.withLock {
                     if (!isActive || loadEpoch.get() != myEpoch) {
@@ -1305,6 +1384,7 @@ fun OryonApp(
         } finally {
             withContext(NonCancellable + Dispatchers.Main) {
                 if (loadEpoch.get() == myEpoch) {
+                    startupLoadCompleted = true
                     isLoadingModel = false
                     if (activeRuntime == ActiveRuntime.NONE &&
                         engineLifecycleState == EngineLifecycleState.LOADING
@@ -4464,6 +4544,100 @@ private fun saveComfortPrefs(context: Context, state: OryonComfortState) {
         .putBoolean(KEY_REDUCE_MOTION, state.reduceMotion)
         .putBoolean(KEY_REDUCE_TRANSPARENCY, state.reduceTransparency)
         .apply()
+}
+
+private fun isSystemMemoryCriticallyLow(context: Context): Boolean {
+    val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager ?: return true
+    val memInfo = ActivityManager.MemoryInfo()
+    am.getMemoryInfo(memInfo)
+    return memInfo.lowMemory || memInfo.availMem <= memInfo.threshold.coerceAtLeast(640L * 1024L * 1024L)
+}
+
+internal fun serializeModelSpecJson(spec: CachedModelSpec): String = JSONObject().apply {
+    put("isLiteRt", spec.isLiteRt)
+    put("modelPath", spec.modelPath)
+    put("tokenizerPath", spec.tokenizerPath)
+    put("displayTitle", spec.displayTitle)
+    put("modelFileName", spec.modelFileName)
+    put("sizeLabel", spec.sizeLabel)
+    put("isGguf", spec.isGguf)
+    put("maxCtx", spec.maxCtx)
+    put("cacheKey", spec.cacheKey)
+    put("preferredLiteRtMode", spec.preferredLiteRtMode?.name ?: JSONObject.NULL)
+    put("preferredRustMode", spec.preferredRustMode)
+}.toString()
+
+internal fun parseModelSpecJson(raw: String?): CachedModelSpec? {
+    val json = raw?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+    return runCatching {
+        val obj = JSONObject(json)
+        val modelPath = obj.optString("modelPath", "").trim()
+        if (modelPath.isEmpty()) return null
+        val modeName = obj.optString("preferredLiteRtMode", "").takeIf { it.isNotEmpty() && it != "null" }
+        CachedModelSpec(
+            isLiteRt = obj.optBoolean("isLiteRt", false),
+            modelPath = modelPath,
+            tokenizerPath = obj.optString("tokenizerPath", ""),
+            displayTitle = obj.optString("displayTitle", "Local Model"),
+            modelFileName = obj.optString("modelFileName", File(modelPath).name),
+            sizeLabel = obj.optString("sizeLabel", "Local file"),
+            isGguf = obj.optBoolean("isGguf", false),
+            maxCtx = obj.optInt("maxCtx", 2048),
+            cacheKey = obj.optString("cacheKey", modelPath),
+            preferredLiteRtMode = modeName?.let { name ->
+                LiteRtBackendMode.entries.firstOrNull { it.name == name }
+            },
+            preferredRustMode = obj.optInt("preferredRustMode", 0),
+        )
+    }.getOrNull()
+}
+
+private fun saveLastLoadedModelSpec(context: Context, spec: CachedModelSpec) {
+    context.applicationContext
+        .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        .edit()
+        .putString(KEY_LAST_MODEL_SPEC, serializeModelSpecJson(spec))
+        .apply()
+}
+
+private fun loadLastLoadedModelSpec(context: Context): CachedModelSpec? {
+    val raw = context.applicationContext
+        .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        .getString(KEY_LAST_MODEL_SPEC, null)
+    return parseModelSpecJson(raw)
+}
+
+private fun clearLastLoadedModelSpec(context: Context) {
+    context.applicationContext
+        .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        .edit()
+        .remove(KEY_LAST_MODEL_SPEC)
+        .apply()
+}
+
+private fun resolveLegacyImportedLiteRtSpec(context: Context): CachedModelSpec? {
+    val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    if (prefs.contains(KEY_LAST_MODEL_SPEC)) return null
+    val modelFile = File(context.filesDir, "imported_model.litertlm")
+    if (!modelFile.exists() || modelFile.length() <= 0L) return null
+    val metaText = runCatching { File(context.filesDir, "imported_litertlm.meta").readText().trim() }.getOrDefault("")
+    val sizeBytes = metaText.substringAfterLast('|', "").toLongOrNull() ?: modelFile.length()
+    val displayName = metaText.substringBeforeLast('|', "").substringAfterLast('|', "")
+        .takeIf { it.isNotBlank() } ?: modelFile.name
+    val cacheKey = metaText.ifBlank { modelFile.absolutePath }
+    return CachedModelSpec(
+        isLiteRt = true,
+        modelPath = modelFile.absolutePath,
+        tokenizerPath = "",
+        displayTitle = formatModelTitle(displayName),
+        modelFileName = displayName,
+        sizeLabel = formatBytesCompact(sizeBytes),
+        isGguf = false,
+        maxCtx = 4096,
+        cacheKey = cacheKey,
+        preferredLiteRtMode = LiteRtBackendMode.NPU,
+        preferredRustMode = 0,
+    )
 }
 
 private suspend fun executeSecondBrainDirectCommand(

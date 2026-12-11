@@ -3,6 +3,7 @@ package com.oryon.ai
 import com.oryon.ai.agent.SafeMathEvaluator
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -119,5 +120,26 @@ class ProductionHardeningTest {
         assertEquals("0", SafeMathEvaluator.formatNumber(-0.0))
         assertEquals("0", SafeMathEvaluator.formatNumber(-1e-14))
         assertEquals("-1e-9", SafeMathEvaluator.formatNumber(-1e-9))
+    }
+
+    @Test
+    fun cachedModelSpecRoundTripsCleanlyAndRejectsInvalidJson() {
+        val original = CachedModelSpec(
+            isLiteRt = true,
+            modelPath = "/data/user/0/com.oryon.ai/files/imported_model.litertlm",
+            tokenizerPath = "",
+            displayTitle = "gemma-4-E2B-it qualcomm sm87",
+            modelFileName = "gemma-4-E2B-it_qualcomm_sm8750.litertlm",
+            sizeLabel = "2.81 GB",
+            isGguf = false,
+            maxCtx = 4096,
+            cacheKey = "content://downloads/gemma|gemma-4-E2B-it_qualcomm_sm8750.litertlm|3016294400",
+            preferredLiteRtMode = LiteRtBackendMode.NPU,
+            preferredRustMode = 0,
+        )
+        val restored = parseModelSpecJson(serializeModelSpecJson(original))
+        assertEquals(original, restored)
+        assertNull(parseModelSpecJson("not-json"))
+        assertNull(parseModelSpecJson("""{"isLiteRt":true}"""))
     }
 }
