@@ -96,6 +96,7 @@ import com.oryon.ai.runtime.SiliconThermalTier
 import com.oryon.ai.runtime.TriSiliconSnapshot
 import com.oryon.ai.runtime.TriSiliconTelemetry
 import com.oryon.ai.server.LocalEdgeServer
+import com.oryon.ai.server.LocalEdgeServerForegroundService
 import com.oryon.ai.ui.components.AttachmentKind
 import com.oryon.ai.ui.components.ChatConversationStream
 import com.oryon.ai.ui.components.ChatMessage
@@ -1168,6 +1169,12 @@ fun OryonApp(
             }
         }
         lifecycleOwner.lifecycle.addObserver(lifecycleObserver)
+        LocalEdgeServerForegroundService.onStopRequestedCallback = {
+            edgeServerRunning = false
+            scope.launch(Dispatchers.IO) {
+                localEdgeServer.stop()
+            }
+        }
 
         val runIdempotentCleanup = {
             if (cleanupExecuted.compareAndSet(false, true)) {
@@ -1181,7 +1188,9 @@ fun OryonApp(
                 runCatching { pendingPhoneAction?.deferred?.complete(false) }
                 pendingPhoneAction = null
                 predictivePrefillController.invalidateWarmState()
+                LocalEdgeServerForegroundService.onStopRequestedCallback = null
                 runCatching { localEdgeServer.stop() }
+                LocalEdgeServerForegroundService.stop(context)
                 edgeServerRunning = false
                 runCatching { audioRecorder.signalCancel() }
                 isRecordingVoice = false
@@ -4438,6 +4447,12 @@ fun OryonApp(
                                                 startRes.onSuccess { bound ->
                                                     edgeServerPort = bound
                                                     edgeServerRunning = true
+                                                    LocalEdgeServerForegroundService.start(
+                                                        context = context,
+                                                        host = if (lanMode) "0.0.0.0" else "127.0.0.1",
+                                                        port = bound,
+                                                        pqcEnforced = edgeRequirePqcOnLan,
+                                                    )
                                                     Toast.makeText(
                                                         context,
                                                         "Edge Server listening on ${if (lanMode) "0.0.0.0" else "127.0.0.1"}:$bound",
@@ -4445,6 +4460,7 @@ fun OryonApp(
                                                     ).show()
                                                 }.onFailure { err ->
                                                     edgeServerRunning = false
+                                                    LocalEdgeServerForegroundService.stop(context)
                                                     Toast.makeText(
                                                         context,
                                                         "Edge Server failed: ${err.message ?: err.javaClass.simpleName}",
@@ -4455,6 +4471,7 @@ fun OryonApp(
                                         }
                                     } else {
                                         edgeServerRunning = false
+                                        LocalEdgeServerForegroundService.stop(context)
                                         scope.launch(Dispatchers.IO) {
                                             localEdgeServer.stop()
                                         }
@@ -4474,8 +4491,15 @@ fun OryonApp(
                                             withContext(Dispatchers.Main) {
                                                 rebindRes.onSuccess { bound ->
                                                     edgeServerPort = bound
+                                                    LocalEdgeServerForegroundService.start(
+                                                        context = context,
+                                                        host = if (allowLan) "0.0.0.0" else "127.0.0.1",
+                                                        port = bound,
+                                                        pqcEnforced = edgeRequirePqcOnLan,
+                                                    )
                                                 }.onFailure { err ->
                                                     edgeServerRunning = false
+                                                    LocalEdgeServerForegroundService.stop(context)
                                                     Toast.makeText(
                                                         context,
                                                         "Failed rebinding Edge Server: ${err.message ?: err.javaClass.simpleName}",
@@ -4495,6 +4519,14 @@ fun OryonApp(
                                 onToggleEdgeRequirePqcOnLan = { enabled ->
                                     edgeRequirePqcOnLan = enabled
                                     controller.setRequirePqcOnLan(enabled)
+                                    if (edgeServerRunning) {
+                                        LocalEdgeServerForegroundService.start(
+                                            context = context,
+                                            host = if (edgeAllowLan) "0.0.0.0" else "127.0.0.1",
+                                            port = edgeServerPort.coerceAtLeast(LocalEdgeServer.DEFAULT_PORT),
+                                            pqcEnforced = enabled,
+                                        )
+                                    }
                                     Toast.makeText(
                                         context,
                                         if (enabled) "LAN PQC envelope required (HTTP 426 on cleartext)" else "LAN PQC enforcement optional",

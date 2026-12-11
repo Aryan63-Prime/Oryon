@@ -13,7 +13,6 @@ import com.oryon.ai.crypto.OryonPqcEnvelopeCipher
 import com.oryon.ai.crypto.OryonPqcFileStore
 import com.oryon.ai.crypto.OryonPqcKeyManager
 import com.oryon.ai.crypto.OryonPqcVault
-import com.oryon.ai.memory.EncryptedMemoryStore
 import com.oryon.ai.memory.SecondBrainRepository
 import com.oryon.ai.memory.SecondBrainRuntime
 import com.oryon.ai.memory.SwappableEmbeddingProvider
@@ -45,10 +44,7 @@ class OryonRuntimeController(
     val pqcFileStore: OryonPqcFileStore = OryonPqcVault.getFileStore(context),
     val thermalConductor: ThermalSiliconConductor = ThermalSiliconConductor(context.applicationContext),
     val secondBrainEmbedder: SwappableEmbeddingProvider = SecondBrainRuntime.getEmbedder(context.applicationContext),
-    val secondBrain: SecondBrainRepository = SecondBrainRepository(
-        store = EncryptedMemoryStore.forContext(context.applicationContext, pqcCipher),
-        embedder = secondBrainEmbedder,
-    ),
+    val secondBrain: SecondBrainRepository = SecondBrainRuntime.getRepository(context.applicationContext),
     val workflowStore: WorkflowStore = WorkflowStore,
     val chatSessionStore: ChatSessionStore = ChatSessionStore,
     val npuEngine: NpuLiteRtEngine = NpuLiteRtEngine(context.applicationContext),

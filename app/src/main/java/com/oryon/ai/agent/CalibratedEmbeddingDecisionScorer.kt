@@ -1,6 +1,7 @@
 package com.oryon.ai.agent
 
 import com.oryon.ai.memory.DeterministicHybridEmbedder
+import com.oryon.ai.memory.LiteRtEmbeddingProvider
 import com.oryon.ai.memory.MemoryEmbeddingProvider
 import com.oryon.ai.memory.SwappableEmbeddingProvider
 import kotlin.math.exp
@@ -81,6 +82,26 @@ class CalibratedEmbeddingDecisionScorer(
 
         if (!globalMaxSim.isFinite() || globalMaxSim < minCosineSimilarity) {
             return null
+        }
+
+        var secondBestSim = Float.NEGATIVE_INFINITY
+        var seenBest = false
+        for (s in maxSims) {
+            if (!seenBest && s == globalMaxSim) {
+                seenBest = true
+                continue
+            }
+            if (s > secondBestSim) {
+                secondBestSim = s
+            }
+        }
+        val isExternalNeural = (embedder as? SwappableEmbeddingProvider)?.isExternalActive == true ||
+            embedder is LiteRtEmbeddingProvider
+        if (!isExternalNeural) {
+            val margin = if (secondBestSim.isFinite()) globalMaxSim - secondBestSim else globalMaxSim
+            if (globalMaxSim < MIN_LEXICAL_TOP_SIMILARITY || margin < MIN_LEXICAL_TOP_MARGIN) {
+                return null
+            }
         }
 
         val invTemp = 1.0 / temperature.coerceAtLeast(0.05f).toDouble()
@@ -167,8 +188,10 @@ class CalibratedEmbeddingDecisionScorer(
     }
 
     companion object {
-        const val DEFAULT_TEMPERATURE = 0.14f
+        const val DEFAULT_TEMPERATURE = 0.12f
         const val DEFAULT_MIN_COSINE_SIMILARITY = 0.45f
+        const val MIN_LEXICAL_TOP_SIMILARITY = 0.55f
+        const val MIN_LEXICAL_TOP_MARGIN = 0.12f
         private const val MAX_TIER1_WORDS = 16
         private val WHITESPACE_REGEX = Regex("\\s+")
 

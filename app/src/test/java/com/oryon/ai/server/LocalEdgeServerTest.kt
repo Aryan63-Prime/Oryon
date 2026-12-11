@@ -227,7 +227,7 @@ class LocalEdgeServerTest {
             val serverEk = Base64.getDecoder().decode(pkJson.getString("public_key_b64"))
             assertEquals(1184, serverEk.size)
 
-            // 3. Plaintext LAN call returns 426 when requirePqcOnLan=true while PQC envelope succeeds
+            // 3. Plaintext LAN call returns 426 when requirePqcOnLan=true; PQC without reply key returns 400; bidirectional PQC succeeds
             requirePqcOnLan = true
             val cleartextMcp = request(
                 port,
@@ -238,8 +238,32 @@ class LocalEdgeServerTest {
             )
             assertEquals(426, cleartextMcp.code)
 
+            val oneWayPayload = JSONObject()
+                .put("path", "/mcp/call")
+                .put("body", JSONObject().put("name", "get_device_status").put("arguments", JSONObject()))
+                .toString()
+            val oneWayEnv = OryonPqcEnvelopeCipher.encryptToPublicKey(
+                serverEk,
+                oneWayPayload.toByteArray(Charsets.UTF_8),
+                LocalEdgeServer.PQC_LAN_DOMAIN,
+            )
+            val missingReplyKeyResp = request(
+                port,
+                "POST",
+                "/v1/pqc/envelope",
+                token = token,
+                jsonBody = JSONObject().put("envelope_b64", Base64.getEncoder().encodeToString(oneWayEnv)).toString(),
+            )
+            assertEquals(400, missingReplyKeyResp.code)
+
+            // Full bidirectional ML-KEM-768 LAN encryption with client ephemeral reply key
+            val clientKm = OryonPqcKeyManager(File(tempFolder.root, "client_reply_id.bin"), InMemoryTestRootSealer())
+            val clientCipher = OryonPqcEnvelopeCipher(clientKm)
+            val clientReplyEkB64 = Base64.getEncoder().encodeToString(clientCipher.publicKeyBytes())
+
             val allowedPayload = JSONObject()
                 .put("path", "/mcp/call")
+                .put("reply_public_key_b64", clientReplyEkB64)
                 .put("body", JSONObject().put("name", "get_device_status").put("arguments", JSONObject()))
                 .toString()
             val encEnvelope = OryonPqcEnvelopeCipher.encryptToPublicKey(
@@ -250,11 +274,19 @@ class LocalEdgeServerTest {
             val envReq = JSONObject().put("envelope_b64", Base64.getEncoder().encodeToString(encEnvelope)).toString()
             val envResp = request(port, "POST", "/v1/pqc/envelope", token = token, jsonBody = envReq)
             assertEquals(200, envResp.code)
-            assertTrue(envResp.body.contains("battery_percent"))
+            assertFalse("Wire response must not leak plaintext battery_percent", envResp.body.contains("battery_percent"))
+            val wireJson = JSONObject(envResp.body)
+            val respEnvBytes = Base64.getDecoder().decode(wireJson.getString("envelope_b64"))
+            val decryptedWire = JSONObject(
+                clientCipher.decrypt(respEnvBytes, LocalEdgeServer.PQC_LAN_DOMAIN).toString(Charsets.UTF_8),
+            )
+            assertEquals(200, decryptedWire.getInt("status"))
+            assertTrue(decryptedWire.getJSONObject("body").toString().contains("battery_percent"))
 
-            // 4. PQC envelope still enforces strict read-only MCP allowlist (403 on mutating tool)
+            // 4. PQC envelope still enforces strict read-only MCP allowlist (403 inside encrypted reply on mutating tool)
             val forbiddenPayload = JSONObject()
                 .put("path", "/mcp/call")
+                .put("reply_public_key_b64", clientReplyEkB64)
                 .put("body", JSONObject().put("name", "toggle_flashlight").put("arguments", JSONObject()))
                 .toString()
             val forbiddenEnv = OryonPqcEnvelopeCipher.encryptToPublicKey(
@@ -269,7 +301,14 @@ class LocalEdgeServerTest {
                 token = token,
                 jsonBody = JSONObject().put("envelope_b64", Base64.getEncoder().encodeToString(forbiddenEnv)).toString(),
             )
-            assertEquals(403, forbiddenResp.code)
+            assertEquals(200, forbiddenResp.code)
+            val forbiddenDecrypted = JSONObject(
+                clientCipher.decrypt(
+                    Base64.getDecoder().decode(JSONObject(forbiddenResp.body).getString("envelope_b64")),
+                    LocalEdgeServer.PQC_LAN_DOMAIN,
+                ).toString(Charsets.UTF_8),
+            )
+            assertEquals(403, forbiddenDecrypted.getInt("status"))
 
             // 5. Connection cap (8 permits) rejects excess stalled clients with 503
             repeat(LocalEdgeServer.MAX_CONCURRENT_CONNECTIONS) {

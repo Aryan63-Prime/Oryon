@@ -103,4 +103,27 @@ class CalibratedEmbeddingDecisionScorerTest {
         assertEquals("toggle_flashlight", postSwapResult.directTool?.toolName)
         assertTrue(postSwapResult.canAutoExecute())
     }
+
+    @Test
+    fun rejectsNonCommandSentencesViaLexicalSimilarityAndMarginGate() = runBlocking {
+        val scorer = CalibratedEmbeddingDecisionScorer(DeterministicHybridEmbedder(256))
+
+        val brokenTorch = scorer.scoreIntent("my phone torch broke yesterday", UserLanguage.ENGLISH)
+        assertTrue(brokenTorch == null || !brokenTorch.canAutoExecute())
+
+        val dndQuestion = scorer.scoreIntent("what is do not disturb mode?", UserLanguage.ENGLISH)
+        assertTrue(dndQuestion == null || !dndQuestion.canAutoExecute())
+
+        val torchOnEn = scorer.scoreIntent("turn on flashlight", UserLanguage.ENGLISH)
+        assertNotNull(torchOnEn)
+        assertEquals("toggle_flashlight", torchOnEn!!.directTool?.toolName)
+        assertEquals("true", torchOnEn.directTool?.args?.get("enabled"))
+        assertTrue(torchOnEn.canAutoExecute())
+
+        val torchOnHi = scorer.scoreIntent("torch jala do", UserLanguage.HINGLISH)
+        assertNotNull(torchOnHi)
+        assertEquals("toggle_flashlight", torchOnHi!!.directTool?.toolName)
+        assertEquals("true", torchOnHi.directTool?.args?.get("enabled"))
+        assertTrue(torchOnHi.canAutoExecute())
+    }
 }

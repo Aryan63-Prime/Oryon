@@ -26,6 +26,36 @@ struct EngineHandle {
     active_backend: String,
     gpu: VulkanGpu,
     native_lib_dir: String,
+    last_tokens: Vec<u32>,
+}
+
+fn compute_kv_reuse_prefix(prev: &[u32], next: &[u32], max_seq_len: usize) -> usize {
+    if prev.is_empty() || next.len() <= 1 || next.len() >= max_seq_len {
+        return 0;
+    }
+    let limit = prev.len().min(next.len() - 1);
+    let mut common = 0usize;
+    while common < limit && prev[common] == next[common] {
+        common += 1;
+    }
+    common
+}
+
+fn reset_run_state(state: &mut RunState) {
+    state.x.fill(0.0);
+    state.xb.fill(0.0);
+    state.xb2.fill(0.0);
+    state.q.fill(0.0);
+    state.k.fill(0.0);
+    state.v.fill(0.0);
+    state.att.fill(0.0);
+    state.hb.fill(0.0);
+    state.hb2.fill(0.0);
+    state.logits.fill(0.0);
+    state.key_cache.fill(0);
+    state.key_cache_scales.fill(1.0);
+    state.value_cache.fill(0);
+    state.value_cache_scales.fill(1.0);
 }
 
 #[derive(Clone)]
@@ -186,6 +216,7 @@ pub extern "system" fn Java_com_oryon_ai_OryonEngine_nativeLoadModel(
                     active_backend,
                     gpu,
                     native_lib_dir: lib_dir,
+                    last_tokens: Vec::new(),
                 })
             }
             Err(_) => 0,
@@ -335,17 +366,41 @@ pub extern "system" fn Java_com_oryon_ai_OryonEngine_nativeGenerate(
         );
 
         let mut history = Vec::with_capacity(max_pos);
-        let mut pos = 0usize;
+        let raw_reuse = compute_kv_reuse_prefix(
+            &eng.last_tokens,
+            &prompt_tokens,
+            eng.model.config.max_seq_len,
+        );
+        let reuse = if raw_reuse > 0
+            && raw_reuse < max_pos
+            && prompt_tokens[..raw_reuse].iter().all(|&t| (t as usize) < vocab_cap)
+        {
+            raw_reuse
+        } else {
+            0
+        };
+        eng.last_tokens.clear();
+        if reuse == 0 {
+            reset_run_state(&mut eng.state);
+        } else {
+            history.extend_from_slice(&prompt_tokens[..reuse]);
+        }
+
+        let mut pos = reuse;
         let mut gpu_executed = false;
+        let mut prefill_aborted = false;
+        let mut callback_failed = false;
         slot.cancelled.store(false, Ordering::Release);
 
-        for &pt in &prompt_tokens {
+        let expected_prefill_end = prompt_tokens.len().min(max_pos).min(eng.model.config.max_seq_len);
+        for &pt in &prompt_tokens[reuse..] {
             let pt_idx = pt as usize;
             if pos >= max_pos
                 || pos >= eng.model.config.max_seq_len
                 || pt_idx >= vocab_cap
                 || slot.cancelled.load(Ordering::Acquire)
             {
+                prefill_aborted = pos < expected_prefill_end;
                 break;
             }
             if eng.backend_mode == 2 {
@@ -376,7 +431,8 @@ pub extern "system" fn Java_com_oryon_ai_OryonEngine_nativeGenerate(
         let mut total_bytes = 0usize;
         let mut tail_out = String::with_capacity(STOP_MARKER_TAIL_CAP);
 
-        while generated < max_gen
+        while !prefill_aborted
+            && generated < max_gen
             && pos < max_pos
             && pos < eng.model.config.max_seq_len
             && total_bytes < MAX_GEN_BYTES
@@ -429,6 +485,7 @@ pub extern "system" fn Java_com_oryon_ai_OryonEngine_nativeGenerate(
                 && !env.exception_check().unwrap_or(true);
             if !callback_ok {
                 clear_pending_jni_exception(&mut env);
+                callback_failed = true;
                 break;
             }
 
@@ -462,6 +519,12 @@ pub extern "system" fn Java_com_oryon_ai_OryonEngine_nativeGenerate(
 
         let secs = t0.elapsed().as_secs_f64().max(1e-6);
         let cancelled = slot.cancelled.load(Ordering::Acquire);
+        if prefill_aborted || callback_failed {
+            eng.last_tokens.clear();
+            reset_run_state(&mut eng.state);
+        } else {
+            eng.last_tokens = history;
+        }
         let displayed_backend = if eng.backend_mode == 2 && gpu_executed {
             format!("GPU: {} (Vulkan)", eng.gpu.gpu_name())
         } else if eng.backend_mode == 2 {
@@ -510,20 +573,8 @@ pub extern "system" fn Java_com_oryon_ai_OryonEngine_nativeResetState(
         };
         slot.cancelled.store(true, Ordering::Release);
         if let Ok(mut eng) = slot.engine.lock() {
-            eng.state.x.fill(0.0);
-            eng.state.xb.fill(0.0);
-            eng.state.xb2.fill(0.0);
-            eng.state.q.fill(0.0);
-            eng.state.k.fill(0.0);
-            eng.state.v.fill(0.0);
-            eng.state.att.fill(0.0);
-            eng.state.hb.fill(0.0);
-            eng.state.hb2.fill(0.0);
-            eng.state.logits.fill(0.0);
-            eng.state.key_cache.fill(0);
-            eng.state.key_cache_scales.fill(1.0);
-            eng.state.value_cache.fill(0);
-            eng.state.value_cache_scales.fill(1.0);
+            eng.last_tokens.clear();
+            reset_run_state(&mut eng.state);
         };
     }));
 }
@@ -595,6 +646,7 @@ mod tests {
             active_backend: "CPU".to_string(),
             gpu: VulkanGpu::probe(),
             native_lib_dir: String::new(),
+            last_tokens: Vec::new(),
         }
     }
 
@@ -609,5 +661,15 @@ mod tests {
         assert!(removed_first.is_some());
         assert!(remove_slot(id).is_none());
         assert!(get_slot(id).is_none());
+    }
+
+    #[test]
+    fn kv_reuse_prefix_handles_empty_identical_divergent_and_overflow() {
+        assert_eq!(compute_kv_reuse_prefix(&[], &[1, 2, 3], 128), 0);
+        assert_eq!(compute_kv_reuse_prefix(&[1, 2, 3], &[1], 128), 0);
+        assert_eq!(compute_kv_reuse_prefix(&[1, 2, 3, 4], &[1, 2, 3, 4, 5], 128), 4);
+        assert_eq!(compute_kv_reuse_prefix(&[1, 2, 3, 4], &[1, 2, 3, 4], 128), 3);
+        assert_eq!(compute_kv_reuse_prefix(&[1, 2, 9, 4], &[1, 2, 3, 4, 5], 128), 2);
+        assert_eq!(compute_kv_reuse_prefix(&[1, 2, 3], &[1, 2, 3, 4], 4), 0);
     }
 }

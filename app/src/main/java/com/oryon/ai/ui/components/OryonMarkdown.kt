@@ -69,7 +69,18 @@ fun OryonMarkdownContent(
     onCopyCode: (String) -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val blocks = remember(markdown) { parseMarkdownBlocks(markdown) }
+    val (finalizedPrefix, activeTail) = remember(markdown) {
+        splitFinalizedMarkdownPrefix(markdown)
+    }
+    val finalizedBlocks = remember(finalizedPrefix) {
+        if (finalizedPrefix.isEmpty()) emptyList() else parseMarkdownBlocks(finalizedPrefix)
+    }
+    val tailBlocks = remember(activeTail) {
+        if (activeTail.isEmpty()) emptyList() else parseMarkdownBlocks(activeTail)
+    }
+    val blocks = remember(finalizedBlocks, tailBlocks) {
+        finalizedBlocks + tailBlocks
+    }
 
     Column(
         modifier = modifier.fillMaxWidth(),
@@ -279,6 +290,52 @@ private fun MarkdownCodeBlockCard(
                 )
             }
         }
+    }
+}
+
+internal fun splitFinalizedMarkdownPrefix(raw: String): Pair<String, String> {
+    val text = if ('\r' in raw) raw.replace("\r\n", "\n") else raw
+    if (text.length < 160) return "" to text
+    var openFenceMarker: String? = null
+    var lastSafeSplit = -1
+    var i = 0
+    while (i < text.length) {
+        val lineStart = i == 0 || text[i - 1] == '\n'
+        if (lineStart) {
+            var j = i
+            while (j < text.length && (text[j] == ' ' || text[j] == '\t')) {
+                j++
+            }
+            if (text.startsWith("```", j)) {
+                openFenceMarker = when (openFenceMarker) {
+                    null -> "```"
+                    "```" -> null
+                    else -> openFenceMarker
+                }
+                i = j + 3
+                continue
+            }
+            if (text.startsWith("~~~", j)) {
+                openFenceMarker = when (openFenceMarker) {
+                    null -> "~~~"
+                    "~~~" -> null
+                    else -> openFenceMarker
+                }
+                i = j + 3
+                continue
+            }
+        }
+        if (openFenceMarker == null && text[i] == '\n' && i + 1 < text.length && text[i + 1] == '\n') {
+            lastSafeSplit = i + 2
+            i += 2
+            continue
+        }
+        i++
+    }
+    return if (lastSafeSplit > 0) {
+        text.substring(0, lastSafeSplit) to text.substring(lastSafeSplit)
+    } else {
+        "" to text
     }
 }
 

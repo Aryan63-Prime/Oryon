@@ -8,10 +8,13 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
+import android.content.Context
+import android.content.ContextWrapper
 import java.io.File
 import java.security.SecureRandom
 import javax.crypto.Cipher
@@ -212,5 +215,21 @@ class SecondBrainRepositoryTest {
         val afterResetHits = reloaded.recall("Boarding gate C14")
         assertTrue(afterResetHits.isNotEmpty())
         assertEquals(256, afterResetHits.first().entry.embedding.size)
+    }
+
+    @Test
+    fun secondBrainRuntimeReturnsSingleSharedRepositoryAcrossCalls() {
+        val fakeFilesDir = tempFolder.newFolder("shared_runtime_dir")
+        fun makeFakeContext(): Context = object : ContextWrapper(null) {
+            override fun getApplicationContext(): Context = this
+            override fun getFilesDir(): File = fakeFilesDir
+        }
+        val ctx1 = makeFakeContext()
+        val ctx2 = makeFakeContext()
+
+        val repo1 = SecondBrainRuntime.getRepository(ctx1)
+        val repo2 = SecondBrainRuntime.getRepository(ctx2)
+        assertSame(repo1, repo2)
+        assertSame(SecondBrainRuntime.getEmbedder(ctx1), SecondBrainRuntime.getEmbedder(ctx2))
     }
 }

@@ -234,14 +234,20 @@ class LocalEdgeServer(
                     )
                 }
                 method == "POST" && path == "/v1/pqc/envelope" -> handlePqcEnvelope(bodyStr, output)
-                method == "POST" && path == "/v1/chat/completions" -> handleChatCompletion(bodyStr, output)
+                method == "POST" && path == "/v1/chat/completions" -> {
+                    val (code, json) = executeChatCompletion(bodyStr)
+                    writeJson(output, code, json)
+                }
                 method == "GET" && path == "/mcp/tools" -> {
                     val tools = JSONArray()
                         .put(JSONObject().put("name", "get_device_status").put("readOnly", true))
                         .put(JSONObject().put("name", "second_brain_recall").put("readOnly", true))
                     writeJson(output, 200, JSONObject().put("tools", tools))
                 }
-                method == "POST" && path == "/mcp/call" -> handleMcpCall(bodyStr, output)
+                method == "POST" && path == "/mcp/call" -> {
+                    val (code, json) = executeMcpCall(bodyStr)
+                    writeJson(output, code, json)
+                }
                 else -> writeJson(output, 404, JSONObject().put("error", "Not found"))
             }
         }
@@ -279,6 +285,31 @@ class LocalEdgeServer(
             writeJson(output, 400, JSONObject().put("error", "Malformed decrypted envelope JSON"))
             return
         }
+        val replyPkB64 = innerReq.optString("reply_public_key_b64", "").trim()
+        if (allowLanBind && requirePqcOnLan() && replyPkB64.isEmpty()) {
+            writeJson(
+                output,
+                400,
+                JSONObject().put("error", "LAN PQC mode requires reply_public_key_b64 for encrypted response"),
+            )
+            return
+        }
+        val replyPkBytes = if (replyPkB64.isNotEmpty()) {
+            runCatching { Base64.getDecoder().decode(replyPkB64) }.getOrNull()?.takeIf { bytes ->
+                bytes.size == 1184 && runCatching {
+                    org.bouncycastle.crypto.params.MLKEMPublicKeyParameters(
+                        org.bouncycastle.crypto.params.MLKEMParameters.ml_kem_768,
+                        bytes,
+                    )
+                }.isSuccess
+            } ?: run {
+                writeJson(output, 400, JSONObject().put("error", "Invalid ML-KEM-768 reply_public_key_b64"))
+                return
+            }
+        } else {
+            null
+        }
+
         val innerPath = innerReq.optString("path", "").trim()
         val innerBodyRaw = innerReq.opt("body")
         val innerBodyStr = when (innerBodyRaw) {
@@ -286,27 +317,41 @@ class LocalEdgeServer(
             is String -> innerBodyRaw
             else -> "{}"
         }
-        when (innerPath) {
-            "/v1/chat/completions" -> handleChatCompletion(innerBodyStr, output)
-            "/mcp/call" -> handleMcpCall(innerBodyStr, output)
-            else -> writeJson(output, 404, JSONObject().put("error", "Unsupported PQC inner path '$innerPath'"))
+        val (statusCode, respJson) = when (innerPath) {
+            "/v1/chat/completions" -> executeChatCompletion(innerBodyStr)
+            "/mcp/call" -> executeMcpCall(innerBodyStr)
+            else -> 404 to JSONObject().put("error", "Unsupported PQC inner path '$innerPath'")
         }
-    }
 
-    private suspend fun handleChatCompletion(bodyStr: String, output: BufferedOutputStream) {
-        if (isThermalCritical()) {
+        if (replyPkBytes != null) {
+            val plainResp = JSONObject()
+                .put("status", statusCode)
+                .put("body", respJson)
+                .toString()
+                .toByteArray(Charsets.UTF_8)
+            val encResp = OryonPqcEnvelopeCipher.encryptToPublicKey(
+                publicKeyBytes = replyPkBytes,
+                plaintext = plainResp,
+                domainAad = PQC_LAN_DOMAIN,
+            )
             writeJson(
                 output,
-                503,
-                JSONObject().put("error", "Thermal Guard active: generative inference temporarily paused"),
+                200,
+                JSONObject()
+                    .put("suite", OryonPqcKeyManager.SUITE_NAME)
+                    .put("envelope_b64", Base64.getEncoder().encodeToString(encResp)),
             )
             return
         }
-        val req = runCatching { JSONObject(bodyStr) }.getOrNull()
-        if (req == null) {
-            writeJson(output, 400, JSONObject().put("error", "Invalid JSON"))
-            return
+        writeJson(output, statusCode, respJson)
+    }
+
+    private suspend fun executeChatCompletion(bodyStr: String): Pair<Int, JSONObject> {
+        if (isThermalCritical()) {
+            return 503 to JSONObject().put("error", "Thermal Guard active: generative inference temporarily paused")
         }
+        val req = runCatching { JSONObject(bodyStr) }.getOrNull()
+            ?: return 400 to JSONObject().put("error", "Invalid JSON")
         val messages = req.optJSONArray("messages")
         val prompt = buildString {
             if (messages != null) {
@@ -317,8 +362,7 @@ class LocalEdgeServer(
             }
         }.trim()
         if (prompt.isEmpty()) {
-            writeJson(output, 400, JSONObject().put("error", "Empty messages"))
-            return
+            return 400 to JSONObject().put("error", "Empty messages")
         }
         val maxTokens = req.optInt("max_tokens", 512).coerceIn(16, 2048)
         val replyRes = runCatching {
@@ -326,12 +370,7 @@ class LocalEdgeServer(
         }
         val reply = replyRes.getOrElse { err ->
             if (err is CancellationException) throw err
-            writeJson(
-                output,
-                503,
-                JSONObject().put("error", err.message ?: "Edge inference unavailable"),
-            )
-            return
+            return 503 to JSONObject().put("error", err.message ?: "Edge inference unavailable")
         }
         val (modelId, _) = activeModelProvider()
         val resp = JSONObject()
@@ -352,23 +391,15 @@ class LocalEdgeServer(
                         ),
                 ),
             )
-        writeJson(output, 200, resp)
+        return 200 to resp
     }
 
-    private suspend fun handleMcpCall(bodyStr: String, output: BufferedOutputStream) {
+    private suspend fun executeMcpCall(bodyStr: String): Pair<Int, JSONObject> {
         val req = runCatching { JSONObject(bodyStr) }.getOrNull()
-        if (req == null) {
-            writeJson(output, 400, JSONObject().put("error", "Invalid JSON"))
-            return
-        }
+            ?: return 400 to JSONObject().put("error", "Invalid JSON")
         val toolName = req.optString("name", "")
         if (toolName !in allowedReadOnlyMcpTools) {
-            writeJson(
-                output,
-                403,
-                JSONObject().put("error", "Tool '$toolName' is not allowed over network MCP"),
-            )
-            return
+            return 403 to JSONObject().put("error", "Tool '$toolName' is not allowed over network MCP")
         }
         val args = req.optJSONObject("arguments") ?: JSONObject()
         val resultText = when (toolName) {
@@ -379,7 +410,7 @@ class LocalEdgeServer(
             )
             else -> ""
         }
-        writeJson(output, 200, JSONObject().put("tool", toolName).put("result", resultText))
+        return 200 to JSONObject().put("tool", toolName).put("result", resultText)
     }
 
     private fun readHeaders(input: BufferedInputStream): String? {

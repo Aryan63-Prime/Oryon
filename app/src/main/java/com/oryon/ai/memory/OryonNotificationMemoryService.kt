@@ -7,6 +7,7 @@ import android.content.Intent
 import android.provider.Settings
 import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
+import com.oryon.ai.crypto.OryonPqcVault
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -46,7 +47,7 @@ object SecondBrainRuntime {
         val appCtx = context.applicationContext
         return synchronized(this) {
             instance ?: SecondBrainRepository(
-                store = EncryptedMemoryStore.forContext(appCtx),
+                store = EncryptedMemoryStore.forContext(appCtx, OryonPqcVault.getCipher(appCtx)),
                 embedder = getEmbedder(appCtx),
             ).also { instance = it }
         }

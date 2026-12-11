@@ -472,11 +472,42 @@ impl WeightMatrix {
 
 #[inline]
 fn dot_i8_scalar(a: &[i8], b: &[i8]) -> i32 {
-    let mut sum: i32 = 0;
-    for i in 0..BLOCK_SIZE {
+    a.iter()
+        .zip(b.iter())
+        .map(|(&x, &y)| (x as i32) * (y as i32))
+        .sum()
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "dotprod")]
+unsafe fn dot_i8_aarch64_dotprod(a: &[i8], b: &[i8]) -> i32 {
+    use core::arch::aarch64::{vaddvq_s32, vdotq_s32, vdupq_n_s32, vld1q_s8};
+    let n = a.len().min(b.len());
+    let mut acc = vdupq_n_s32(0);
+    let mut i = 0usize;
+    while i + 16 <= n {
+        let va = vld1q_s8(a.as_ptr().add(i));
+        let vb = vld1q_s8(b.as_ptr().add(i));
+        acc = vdotq_s32(acc, va, vb);
+        i += 16;
+    }
+    let mut sum = vaddvq_s32(acc);
+    while i < n {
         sum += (a[i] as i32) * (b[i] as i32);
+        i += 1;
     }
     sum
+}
+
+#[inline]
+fn dot_i8_fast(a: &[i8], b: &[i8]) -> i32 {
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("dotprod") {
+            return unsafe { dot_i8_aarch64_dotprod(a, b) };
+        }
+    }
+    dot_i8_scalar(a, b)
 }
 
 fn quantize_vec_q8(x: &[f32]) -> (Vec<f32>, Vec<i8>) {
@@ -513,23 +544,22 @@ fn dot_q8_row(w_scales: &[f32], w_quants: &[i8], x_scales: &[f32], x_quants: &[i
     for b in 0..w_scales.len() {
         let ws = &w_quants[b * BLOCK_SIZE..(b + 1) * BLOCK_SIZE];
         let xs = &x_quants[b * BLOCK_SIZE..(b + 1) * BLOCK_SIZE];
-        acc += dot_i8_scalar(ws, xs) as f32 * w_scales[b] * x_scales[b];
+        acc += dot_i8_fast(ws, xs) as f32 * w_scales[b] * x_scales[b];
     }
     acc
 }
 
 fn dot_q4_row(w_scales: &[f32], w_packed: &[u8], x_scales: &[f32], x_quants: &[i8]) -> f32 {
     let mut acc = 0.0f32;
+    let mut wq = [0i8; BLOCK_SIZE];
     for b in 0..w_scales.len() {
         let wp = &w_packed[b * 16..(b + 1) * 16];
         let xs = &x_quants[b * BLOCK_SIZE..(b + 1) * BLOCK_SIZE];
-        let mut sum = 0i32;
         for i in 0..16 {
-            let q0 = (wp[i] & 15) as i32 - 8;
-            let q1 = (wp[i] >> 4) as i32 - 8;
-            sum += q0 * xs[2 * i] as i32 + q1 * xs[2 * i + 1] as i32;
+            wq[2 * i] = (wp[i] & 15) as i8 - 8;
+            wq[2 * i + 1] = (wp[i] >> 4) as i8 - 8;
         }
-        acc += sum as f32 * w_scales[b] * x_scales[b];
+        acc += dot_i8_fast(&wq, xs) as f32 * w_scales[b] * x_scales[b];
     }
     acc
 }
@@ -845,6 +875,19 @@ mod k_quant_tests {
                 out_q6k_1t[r],
                 out_q6k_4t[r]
             );
+        }
+    }
+
+    #[test]
+    fn dot_i8_fast_matches_scalar_across_lengths_and_signs() {
+        for len in [32usize, 64usize, 128usize] {
+            let a: Vec<i8> = (0..len)
+                .map(|i| (((i * 17 + 5) % 255) as i32 - 127) as i8)
+                .collect();
+            let b: Vec<i8> = (0..len)
+                .map(|i| (((i * 31 + 19) % 255) as i32 - 127) as i8)
+                .collect();
+            assert_eq!(dot_i8_fast(&a, &b), dot_i8_scalar(&a, &b));
         }
     }
 }
