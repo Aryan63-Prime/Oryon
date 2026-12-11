@@ -139,6 +139,13 @@ object SlashCommandRegistry {
             description = "List or remove PQC-encrypted custom skills (0 tok)",
             riskLevel = ActionRiskLevel.SAFE_READ_ONLY,
         ),
+        SlashCommandSpec(
+            command = "/do",
+            aliases = emptyList(),
+            usage = "/do <task> | /do stop",
+            description = "Run multi-step autonomous cross-app UI task (stops before Pay/Checkout)",
+            riskLevel = ActionRiskLevel.EXTERNAL_CONFIRM,
+        ),
     )
 
     fun isBuiltInCommand(slashName: String): Boolean {
@@ -583,6 +590,36 @@ object SlashCommandRegistry {
                         )
                     }
                     else -> null
+                }
+            }
+            "/do" -> {
+                val goal = trimmed.drop(cmd.length).trim()
+                if (goal.isEmpty()) return null
+                if (goal.equals("stop", ignoreCase = true) || goal.equals("cancel", ignoreCase = true)) {
+                    DecisionRouteResult(
+                        intent = RouteIntent.DIRECT_TOOL,
+                        riskLevel = ActionRiskLevel.SAFE_READ_ONLY,
+                        confidence = 1.0f,
+                        language = language,
+                        tier = RouterTier.SLASH_COMMAND,
+                        latencyMs = elapsedMs,
+                        directTool = ToolDispatchSpec("autonomous_ui_task", mapOf("action" to "stop")),
+                        rationale = "Stop active autonomous UI task",
+                    )
+                } else {
+                    DecisionRouteResult(
+                        intent = RouteIntent.DIRECT_TOOL,
+                        riskLevel = ActionRiskLevel.EXTERNAL_CONFIRM,
+                        confidence = 1.0f,
+                        language = language,
+                        tier = RouterTier.SLASH_COMMAND,
+                        latencyMs = elapsedMs,
+                        directTool = ToolDispatchSpec(
+                            "autonomous_ui_task",
+                            mapOf("action" to "start", "goal" to goal),
+                        ),
+                        rationale = "Autonomous cross-app UI task (requires confirmation & stops before Pay)",
+                    )
                 }
             }
             else -> null

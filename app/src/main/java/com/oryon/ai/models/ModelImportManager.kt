@@ -127,8 +127,9 @@ object ModelUrlValidator {
             return ModelImportParseResult.Rejected("Path traversal sequence detected in URL path.")
         }
 
-        val (normalizedPath, repoPath) = normalizeHfPath(host, decodedPath)
-        val fileName = normalizedPath.substringAfterLast('/')
+        val (_, repoPath) = normalizeHfPath(host, decodedPath)
+        val (normalizedRawPath, _) = normalizeHfPath(host, rawPath)
+        val fileName = decodedPath.substringAfterLast('/')
         if (fileName.isBlank()) {
             return ModelImportParseResult.Rejected("Model URL must point to a file, not a directory.")
         }
@@ -146,7 +147,7 @@ object ModelUrlValidator {
         }
 
         val querySuffix = uri.rawQuery?.takeIf { it.isNotEmpty() }?.let { "?$it" }.orEmpty()
-        val finalUrl = "https://$host$normalizedPath$querySuffix"
+        val finalUrl = "https://$host$normalizedRawPath$querySuffix"
         val displayName = customName?.take(80) ?: fileName.substringBeforeLast('.')
 
         return ModelImportParseResult.Valid(
@@ -189,19 +190,19 @@ object ModelUrlValidator {
         }
     }
 
-    private fun normalizeHfPath(host: String, path: String): Pair<String, String> {
+    private fun normalizeHfPath(host: String, rawPath: String): Pair<String, String> {
         if (host == "huggingface.co") {
-            BLOB_PATH_REGEX.matchEntire(path)?.let { match ->
+            BLOB_PATH_REGEX.matchEntire(rawPath)?.let { match ->
                 val repo = match.groupValues[1]
                 val rest = match.groupValues[2]
                 return "/$repo/resolve/$rest" to repo
             }
-            RESOLVE_PATH_REGEX.matchEntire(path)?.let { match ->
-                return path to match.groupValues[1]
+            RESOLVE_PATH_REGEX.matchEntire(rawPath)?.let { match ->
+                return rawPath to match.groupValues[1]
             }
         }
-        val fallbackRepo = path.trimStart('/').substringBeforeLast('/', host)
-        return path to fallbackRepo
+        val fallbackRepo = rawPath.trimStart('/').substringBeforeLast('/', host)
+        return rawPath to fallbackRepo
     }
 
     private fun containsUnsafeCharacters(value: String): Boolean =

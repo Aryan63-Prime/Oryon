@@ -968,6 +968,81 @@ class OryonPhoneTools(private val context: Context) : ToolSet {
         )
     }
 
+    private data class LaunchAppCandidate(
+        val label: String,
+        val packageName: String,
+        val activityName: String,
+        val score: Int,
+    )
+
+    private fun resolveBestLaunchableApp(cleanQuery: String): Pair<LaunchAppCandidate?, List<String>> {
+        val pm = context.packageManager
+        val mainIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+        val resolved = runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                pm.queryIntentActivities(mainIntent, PackageManager.ResolveInfoFlags.of(0L))
+            } else {
+                @Suppress("DEPRECATION")
+                pm.queryIntentActivities(mainIntent, 0)
+            }
+        }.getOrDefault(emptyList())
+
+        val normQuery = cleanQuery.lowercase(Locale.US)
+        val queryTokens = normQuery.split(Regex("\\s+")).filter { it.isNotEmpty() }
+        val allowSelf = normQuery.contains("oryon")
+
+        val candidates = resolved.mapNotNull { info ->
+            val actInfo = info.activityInfo ?: return@mapNotNull null
+            val pkg = actInfo.packageName ?: return@mapNotNull null
+            if (!allowSelf && pkg == context.packageName) return@mapNotNull null
+            val label = info.loadLabel(pm).toString().trim().ifBlank { pkg }
+            val normLabel = label.lowercase(Locale.US)
+            val normPkg = pkg.lowercase(Locale.US)
+            val score = when {
+                normLabel == normQuery -> 100
+                normLabel.startsWith(normQuery) -> 85
+                normLabel.contains(normQuery) -> 70
+                queryTokens.isNotEmpty() && queryTokens.all { tok -> normLabel.contains(tok) } -> 60
+                normPkg.contains(normQuery) -> 45
+                queryTokens.isNotEmpty() && queryTokens.any { tok -> tok.length >= 3 && (normLabel.contains(tok) || normPkg.contains(tok)) } -> 25
+                else -> 0
+            }
+            LaunchAppCandidate(label = label, packageName = pkg, activityName = actInfo.name, score = score)
+        }
+
+        val best = candidates.filter { it.score > 0 }.maxWithOrNull(
+            compareBy<LaunchAppCandidate> { it.score }.thenByDescending { -it.label.length },
+        )
+        val availableSample = candidates.map {
+            UntrustedObservationSanitizer.sanitizeText(it.label, 80)
+        }.distinct().sorted().take(15)
+        return best to availableSample
+    }
+
+    /**
+     * Direct foreground launcher used by verified [AutonomousTaskRunner] sessions after
+     * upfront user confirmation of `/do`.
+     */
+    fun openAppByName(appName: String): Boolean {
+        val cleanQuery = appName.trim()
+        if (cleanQuery.isEmpty()) return false
+        val (best, _) = resolveBestLaunchableApp(cleanQuery)
+        if (best == null) return false
+        val launchIntent = context.packageManager.getLaunchIntentForPackage(best.packageName)
+            ?: Intent(Intent.ACTION_MAIN).apply {
+                addCategory(Intent.CATEGORY_LAUNCHER)
+                component = ComponentName(best.packageName, best.activityName)
+            }
+        launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        val (launchOk, _) = launchExternalActivityVerified(
+            intent = launchIntent,
+            expectedPackage = best.packageName,
+            expectForegroundTransition = true,
+            settleMs = 600L,
+        )
+        return launchOk
+    }
+
     @Tool(
         description = "Find and launch an installed Android application by name (e.g. 'Clock', 'WhatsApp', 'YouTube', 'Settings', 'Chrome')."
     )
@@ -990,49 +1065,7 @@ class OryonPhoneTools(private val context: Context) : ToolSet {
         }
 
         val pm = context.packageManager
-        val mainIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
-        val resolved = runCatching {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                pm.queryIntentActivities(mainIntent, PackageManager.ResolveInfoFlags.of(0L))
-            } else {
-                @Suppress("DEPRECATION")
-                pm.queryIntentActivities(mainIntent, 0)
-            }
-        }.getOrDefault(emptyList())
-
-        data class AppCandidate(
-            val label: String,
-            val packageName: String,
-            val activityName: String,
-            val score: Int,
-        )
-
-        val normQuery = cleanQuery.lowercase(Locale.US)
-        val queryTokens = normQuery.split(Regex("\\s+")).filter { it.isNotEmpty() }
-        val allowSelf = normQuery.contains("oryon")
-
-        val candidates = resolved.mapNotNull { info ->
-            val actInfo = info.activityInfo ?: return@mapNotNull null
-            val pkg = actInfo.packageName ?: return@mapNotNull null
-            if (!allowSelf && pkg == context.packageName) return@mapNotNull null
-            val label = info.loadLabel(pm).toString().trim().ifBlank { pkg }
-            val normLabel = label.lowercase(Locale.US)
-            val normPkg = pkg.lowercase(Locale.US)
-            val score = when {
-                normLabel == normQuery -> 100
-                normLabel.startsWith(normQuery) -> 85
-                normLabel.contains(normQuery) -> 70
-                queryTokens.isNotEmpty() && queryTokens.all { tok -> normLabel.contains(tok) } -> 60
-                normPkg.contains(normQuery) -> 45
-                queryTokens.isNotEmpty() && queryTokens.any { tok -> tok.length >= 3 && (normLabel.contains(tok) || normPkg.contains(tok)) } -> 25
-                else -> 0
-            }
-            AppCandidate(label = label, packageName = pkg, activityName = actInfo.name, score = score)
-        }
-
-        val best = candidates.filter { it.score > 0 }.maxWithOrNull(
-            compareBy<AppCandidate> { it.score }.thenByDescending { -it.label.length }
-        )
+        val (best, availableSample) = resolveBestLaunchableApp(cleanQuery)
 
         if (best == null) {
             val latencyMs = elapsedMsSince(startNs)
@@ -1043,9 +1076,6 @@ class OryonPhoneTools(private val context: Context) : ToolSet {
                 state = AgentStepState.PAUSED,
                 latencyMs = latencyMs,
             )
-            val availableSample = candidates.map {
-                UntrustedObservationSanitizer.sanitizeText(it.label, 80)
-            }.distinct().sorted().take(15)
             return mapOf(
                 "status" to "not_found",
                 "requested" to cleanQuery,

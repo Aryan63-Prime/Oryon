@@ -71,6 +71,8 @@ import com.oryon.ai.agent.ActionRiskLevel
 import com.oryon.ai.agent.AgentExecutionListener
 import com.oryon.ai.agent.AgentStepState
 import com.oryon.ai.agent.AgentStepUpdate
+import com.oryon.ai.agent.AutonomousRunResult
+import com.oryon.ai.agent.AutonomousRunStatus
 import com.oryon.ai.agent.CompiledWorkflow
 import com.oryon.ai.agent.DecisionOption
 import com.oryon.ai.agent.DecisionQuestion
@@ -723,6 +725,7 @@ fun OryonApp(
             engineLifecycleState = EngineLifecycleState.CANCELLING
         }
         controller.offlineTts.stopImmediately()
+        controller.autonomousTaskRunner.cancel()
         npuEngine.cancelPendingConfirmations()
         when (activeRuntime) {
             ActiveRuntime.LITERT_NPU -> npuEngine.cancel()
@@ -1291,6 +1294,7 @@ fun OryonApp(
                 liveVoiceActive = false
                 liveVoiceListening = false
                 audioScribeActive = false
+                runCatching { controller.autonomousTaskRunner.cancel() }
                 runCatching { controller.offlineStt.destroy() }
                 runCatching { controller.offlineTts.shutdown() }
             }
@@ -2629,6 +2633,230 @@ fun OryonApp(
                             runCatching { listState.animateScrollToItem(replyIdx) }
                         }
                         upsertActiveSession()
+                    }
+                    return@launch
+                }
+
+                if (spec.toolName == "autonomous_ui_task") {
+                    val reqAction = spec.args["action"].orEmpty()
+                    if (reqAction == "stop") {
+                        controller.autonomousTaskRunner.cancel()
+                        val stoppedMsg = LanguageMirrorDetector.formatHardwareConfirmation(
+                            language = route.language,
+                            englishText = "Stopped active autonomous UI task (0 LLM tokens).",
+                            hinglishText = "Active autonomous UI task band kar diya gaya (0 LLM tokens).",
+                            hindiText = "सक्रिय स्वचालित UI कार्य रोक दिया गया (0 LLM टोकन)।",
+                        )
+                        val doneSteps = composeDirectSteps(
+                            RuntimeStep(
+                                title = "Autonomous Agent · Stopped",
+                                detail = "Overlay dismissed · 0 tok",
+                                status = StepStatus.COMPLETED,
+                            ),
+                        )
+                        withContext(Dispatchers.Main) {
+                            if (generationEpoch.get() == myGenEpoch && replyIdx in messages.indices) {
+                                messages[replyIdx] = messages[replyIdx].copy(
+                                    text = stoppedMsg,
+                                    stats = "Autonomous Agent · ${route.latencyMs} ms · 0 tok",
+                                    modelName = modelNameForTurn,
+                                    acceleratorName = acceleratorNameForTurn,
+                                    steps = doneSteps,
+                                )
+                                upsertActiveSession()
+                            }
+                        }
+                        return@launch
+                    }
+
+                    val goal = spec.args["goal"].orEmpty().trim()
+                    if (!OryonAccessibilityService.isServiceEnabled(context)) {
+                        val accMsg = LanguageMirrorDetector.formatHardwareConfirmation(
+                            language = route.language,
+                            englishText = "Enable **Oryon Screen Assistant** in Android Accessibility Settings to run `/do` tasks.",
+                            hinglishText = "`/do` tasks chalane ke liye Android Accessibility Settings mein **Oryon Screen Assistant** chalu karein.",
+                            hindiText = "`/do` कार्य चलाने के लिए Android Accessibility Settings में **Oryon Screen Assistant** सक्षम करें।",
+                        )
+                        val doneSteps = composeDirectSteps(
+                            RuntimeStep(
+                                title = "Accessibility Required",
+                                detail = "Waiting for Accessibility permission",
+                                status = StepStatus.WAITING,
+                            ),
+                        )
+                        withContext(Dispatchers.Main) {
+                            if (generationEpoch.get() == myGenEpoch) {
+                                accessibilityEnabled = false
+                                activeSheet = ActiveModalSheet.ACCESSIBILITY_ONBOARDING
+                                if (replyIdx in messages.indices) {
+                                    messages[replyIdx] = messages[replyIdx].copy(
+                                        text = accMsg,
+                                        stats = "Accessibility · 0 tok",
+                                        modelName = modelNameForTurn,
+                                        acceleratorName = acceleratorNameForTurn,
+                                        steps = doneSteps,
+                                    )
+                                    upsertActiveSession()
+                                }
+                            }
+                        }
+                        return@launch
+                    }
+
+                    if (!modelReady) {
+                        val noModelMsg = LanguageMirrorDetector.formatHardwareConfirmation(
+                            language = route.language,
+                            englishText = "Load a local `.litertlm` or `.gguf` model in **Silicon & model** before starting `/do`.",
+                            hinglishText = "`/do` shuru karne se pehle **Silicon & model** mein local `.litertlm` ya `.gguf` model load karein.",
+                            hindiText = "`/do` शुरू करने से पहले **Silicon & model** में स्थानीय `.litertlm` या `.gguf` मॉडल लोड करें।",
+                        )
+                        val doneSteps = composeDirectSteps(
+                            RuntimeStep(
+                                title = "Model Not Loaded",
+                                detail = "Load a local decoder first",
+                                status = StepStatus.WAITING,
+                            ),
+                        )
+                        withContext(Dispatchers.Main) {
+                            if (generationEpoch.get() == myGenEpoch && replyIdx in messages.indices) {
+                                messages[replyIdx] = messages[replyIdx].copy(
+                                    text = noModelMsg,
+                                    stats = "Autonomous Agent · Paused",
+                                    modelName = modelNameForTurn,
+                                    acceleratorName = acceleratorNameForTurn,
+                                    steps = doneSteps,
+                                )
+                                upsertActiveSession()
+                            }
+                        }
+                        return@launch
+                    }
+
+                    val initialThermal = thermalConductor.currentBudget()
+                    if (thermalThrottled || !initialThermal.allowHeavyLlmTurn) {
+                        val thermMsg = LanguageMirrorDetector.formatHardwareConfirmation(
+                            language = route.language,
+                            englishText = "Thermal Guard (${initialThermal.statusBadge}) paused autonomous UI task — wait for cooling.",
+                            hinglishText = "Thermal Guard (${initialThermal.statusBadge}) ne autonomous task roka hai — thoda thanda hone dein.",
+                            hindiText = "थर्मल गार्ड (${initialThermal.statusBadge}) ने स्वचालित कार्य रोक दिया है — ठंडा होने की प्रतीक्षा करें।",
+                        )
+                        val doneSteps = composeDirectSteps(
+                            RuntimeStep(
+                                title = "Thermal Guard · Paused",
+                                detail = initialThermal.statusBadge,
+                                status = StepStatus.WAITING,
+                            ),
+                        )
+                        withContext(Dispatchers.Main) {
+                            if (generationEpoch.get() == myGenEpoch && replyIdx in messages.indices) {
+                                messages[replyIdx] = messages[replyIdx].copy(
+                                    text = thermMsg,
+                                    stats = "Thermal · Paused",
+                                    modelName = modelNameForTurn,
+                                    acceleratorName = acceleratorNameForTurn,
+                                    steps = doneSteps,
+                                )
+                                upsertActiveSession()
+                            }
+                        }
+                        return@launch
+                    }
+
+                    val approved = npuEngine.phoneTools.requestExternalActionConfirmation(
+                        action = "Autonomous UI Task (/do)",
+                        target = goal.take(64),
+                        detail = "Start autonomous UI task: $goal\n\nOryon will show a floating Stop pill and hard-stop before any Checkout/Pay button.",
+                    )
+                    if (!approved) {
+                        val cancelMsg = LanguageMirrorDetector.formatHardwareConfirmation(
+                            language = route.language,
+                            englishText = "Autonomous UI task cancelled because confirmation was not approved.",
+                            hinglishText = "Confirmation na milne par autonomous UI task cancel kar diya gaya.",
+                            hindiText = "स्वीकृति न मिलने के कारण स्वचालित UI कार्य रद्द कर दिया गया।",
+                        )
+                        val doneSteps = composeDirectSteps(
+                            RuntimeStep(
+                                title = "Autonomous Agent · Declined",
+                                detail = "User confirmation cancelled",
+                                status = StepStatus.WAITING,
+                            ),
+                        )
+                        withContext(Dispatchers.Main) {
+                            if (generationEpoch.get() == myGenEpoch && replyIdx in messages.indices) {
+                                messages[replyIdx] = messages[replyIdx].copy(
+                                    text = cancelMsg,
+                                    stats = "Autonomous Agent · Paused",
+                                    modelName = modelNameForTurn,
+                                    acceleratorName = acceleratorNameForTurn,
+                                    steps = doneSteps,
+                                )
+                                upsertActiveSession()
+                            }
+                        }
+                        return@launch
+                    }
+
+                    withContext(Dispatchers.Main) {
+                        if (generationEpoch.get() == myGenEpoch && replyIdx in messages.indices) {
+                            messages[replyIdx] = messages[replyIdx].copy(
+                                steps = composeDirectSteps(
+                                    RuntimeStep(
+                                        title = "Autonomous Agent · Running",
+                                        detail = "Floating Stop pill active · checkout hard-stop armed",
+                                        status = StepStatus.RUNNING,
+                                    ),
+                                ),
+                            )
+                        }
+                    }
+
+                    val runResult = controller.autonomousTaskRunner.run(
+                        goal = goal,
+                        decideNextStep = { stepPrompt ->
+                            controller.completeChatDelegate(stepPrompt, 192)
+                        },
+                        openApp = { appName ->
+                            npuEngine.phoneTools.openAppByName(appName)
+                        },
+                        isThermalBlocked = {
+                            thermalThrottled || !thermalConductor.currentBudget().allowHeavyLlmTurn
+                        },
+                    )
+                    val formattedResult = formatAutonomousRunResult(
+                        result = runResult,
+                        language = route.language,
+                    )
+                    val finalStepTitle = when (runResult.status) {
+                        AutonomousRunStatus.COMPLETED -> "Autonomous Agent · Completed"
+                        AutonomousRunStatus.HANDOFF_AT_CHECKOUT -> "Checkout Guard · Handed Off"
+                        AutonomousRunStatus.STOPPED -> "Autonomous Agent · Stopped"
+                        AutonomousRunStatus.FAILED -> "Autonomous Agent · Stopped/Failed"
+                        else -> "Autonomous Agent · Finished"
+                    }
+                    val finalStepStatus = when (runResult.status) {
+                        AutonomousRunStatus.COMPLETED,
+                        AutonomousRunStatus.HANDOFF_AT_CHECKOUT -> StepStatus.COMPLETED
+                        else -> StepStatus.WAITING
+                    }
+                    val doneSteps = composeDirectSteps(
+                        RuntimeStep(
+                            title = finalStepTitle,
+                            detail = "${runResult.stepsExecuted} step(s) executed",
+                            status = finalStepStatus,
+                        ),
+                    )
+                    withContext(Dispatchers.Main) {
+                        if (generationEpoch.get() == myGenEpoch && replyIdx in messages.indices) {
+                            messages[replyIdx] = messages[replyIdx].copy(
+                                text = formattedResult,
+                                stats = "Autonomous · ${runResult.stepsExecuted} steps",
+                                modelName = loadedModelFileName.ifBlank { modelNameForTurn },
+                                acceleratorName = currentAcceleratorDisplayName(),
+                                steps = doneSteps,
+                            )
+                            runCatching { listState.animateScrollToItem(replyIdx) }
+                            upsertActiveSession()
+                        }
                     }
                     return@launch
                 }
@@ -6530,4 +6758,48 @@ private suspend fun executeSkillManageDirectCommand(
             "$header\n$rows\n\nUse `/skills remove <id>` to delete." to true
         }
     }
+}
+
+private fun formatAutonomousRunResult(
+    result: AutonomousRunResult,
+    language: UserLanguage,
+): String {
+    val header = when (result.status) {
+        AutonomousRunStatus.COMPLETED -> LanguageMirrorDetector.formatHardwareConfirmation(
+            language = language,
+            englishText = "**Autonomous Task Completed** (${result.stepsExecuted} steps)",
+            hinglishText = "**Autonomous Task Poora Hua** (${result.stepsExecuted} steps)",
+            hindiText = "**स्वचालित कार्य पूर्ण** (${result.stepsExecuted} चरण)",
+        )
+        AutonomousRunStatus.HANDOFF_AT_CHECKOUT -> LanguageMirrorDetector.formatHardwareConfirmation(
+            language = language,
+            englishText = "**Checkout / Payment Handoff** (${result.stepsExecuted} steps) — finish payment safely yourself",
+            hinglishText = "**Checkout / Payment Handoff** (${result.stepsExecuted} steps) — ab aage payment khud complete karein",
+            hindiText = "**चेकआउट / भुगतान हैंडऑफ़** (${result.stepsExecuted} चरण) — कृपया भुगतान स्वयं सुरक्षित रूप से पूरा करें",
+        )
+        AutonomousRunStatus.STOPPED -> LanguageMirrorDetector.formatHardwareConfirmation(
+            language = language,
+            englishText = "**Autonomous Task Stopped** (${result.stepsExecuted} steps)",
+            hinglishText = "**Autonomous Task Ruka** (${result.stepsExecuted} steps)",
+            hindiText = "**स्वचालित कार्य रोका गया** (${result.stepsExecuted} चरण)",
+        )
+        else -> LanguageMirrorDetector.formatHardwareConfirmation(
+            language = language,
+            englishText = "**Autonomous Task Halted** (${result.stepsExecuted} steps)",
+            hinglishText = "**Autonomous Task Ruk Gaya** (${result.stepsExecuted} steps)",
+            hindiText = "**स्वचालित कार्य बाधित** (${result.stepsExecuted} चरण)",
+        )
+    }
+    return buildString {
+        appendLine(header)
+        appendLine()
+        appendLine(result.summary)
+        if (result.trace.isNotEmpty()) {
+            appendLine()
+            appendLine("**Trace**")
+            result.trace.takeLast(8).forEach { line ->
+                appendLine("- $line")
+            }
+        }
+    }.trim()
 }

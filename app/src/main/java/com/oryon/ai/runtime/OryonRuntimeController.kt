@@ -4,6 +4,7 @@ import android.content.Context
 import com.oryon.ai.ChatSessionStore
 import com.oryon.ai.LocalAudioRecorder
 import com.oryon.ai.NpuLiteRtEngine
+import com.oryon.ai.agent.AutonomousTaskRunner
 import com.oryon.ai.agent.CalibratedEmbeddingDecisionScorer
 import com.oryon.ai.agent.CompiledWorkflow
 import com.oryon.ai.agent.NeuralOsRouter
@@ -73,6 +74,7 @@ class OryonRuntimeController(
     val decisionEngine: OryonDecisionEngine = OryonDecisionEngine(secondBrainEmbedder)
     val thinkingEscalator: AdaptiveThinkingEscalator = AdaptiveThinkingEscalator(decisionEngine)
     val cameraFrameBudgetGuard: CameraFrameBudgetGuard = CameraFrameBudgetGuard()
+    val autonomousTaskRunner: AutonomousTaskRunner = AutonomousTaskRunner()
     val skillRepository: OryonSkillRepository = OryonSkillRepository(
         storeFile = File(appContext.filesDir, "skills.pq.enc"),
         pqcCipher = pqcCipher,

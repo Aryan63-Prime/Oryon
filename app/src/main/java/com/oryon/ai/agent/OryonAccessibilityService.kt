@@ -115,6 +115,7 @@ class OryonAccessibilityService : AccessibilityService() {
             private set
 
         private val latestSnapshotTargets = AtomicReference<List<PinnedUiTarget>>(emptyList())
+        private val latestPrunedTargets = AtomicReference<List<PinnedUiTarget>>(emptyList())
         private val recentNonOryonSnapshot = AtomicReference<Pair<Long, ActiveScreenSnapshot>?>(null)
         private val recentNonOryonCapture = AtomicReference<Pair<Long, AnnotatedScreenCapture>?>(null)
 
@@ -244,6 +245,36 @@ class OryonAccessibilityService : AccessibilityService() {
         fun performGlobalHome(): Pair<Boolean, String> =
             instance?.performGlobalHome()
                 ?: (false to "Accessibility service is unavailable.")
+
+        fun showAgentOverlay(statusText: String, onStop: () -> Unit) {
+            instance?.overlayController?.show(statusText, onStop)
+        }
+
+        fun updateAgentOverlay(statusText: String, isHandoff: Boolean = false) {
+            instance?.overlayController?.updateStatus(statusText, isHandoff)
+        }
+
+        suspend fun requestOverlayConfirmation(promptText: String): Boolean =
+            instance?.overlayController?.requestInlineConfirmation(promptText) ?: false
+
+        fun hideAgentOverlay() {
+            instance?.overlayController?.hide()
+        }
+
+        fun capturePrunedUiSnapshot(): Pair<String, List<PrunedUiNode>>? =
+            instance?.capturePrunedUiSnapshot()
+
+        fun performClickOnPrunedNode(node: PrunedUiNode): Boolean =
+            instance?.performClickOnPrunedNode(node) ?: false
+
+        fun performTypeOnPrunedNode(node: PrunedUiNode, text: String): Boolean =
+            instance?.performTypeOnPrunedNode(node, text) ?: false
+
+        fun performAutonomousScroll(direction: String): Boolean =
+            instance?.performScroll(direction)?.first ?: false
+
+        fun performBack(): Boolean =
+            instance?.performBack() ?: false
 
         fun captureAnnotatedScreen(context: Context): AnnotatedScreenCapture {
             val appCtx = context.applicationContext
@@ -388,9 +419,12 @@ class OryonAccessibilityService : AccessibilityService() {
         }
     }
 
+    private var overlayController: OryonAgentOverlayController? = null
+
     override fun onServiceConnected() {
         super.onServiceConnected()
         instance = this
+        overlayController = OryonAgentOverlayController(this)
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
@@ -400,18 +434,24 @@ class OryonAccessibilityService : AccessibilityService() {
     override fun onInterrupt() = Unit
 
     override fun onUnbind(intent: Intent?): Boolean {
+        overlayController?.hide()
+        overlayController = null
         if (instance === this) {
             instance = null
         }
         latestSnapshotTargets.set(emptyList())
+        latestPrunedTargets.set(emptyList())
         return super.onUnbind(intent)
     }
 
     override fun onDestroy() {
+        overlayController?.hide()
+        overlayController = null
         if (instance === this) {
             instance = null
         }
         latestSnapshotTargets.set(emptyList())
+        latestPrunedTargets.set(emptyList())
         super.onDestroy()
     }
 
@@ -725,6 +765,160 @@ class OryonAccessibilityService : AccessibilityService() {
     fun performGlobalHome(): Pair<Boolean, String> {
         val ok = safeNodeOp(false) { performGlobalAction(GLOBAL_ACTION_HOME) }
         return if (ok) true to "Returned to Android Home screen." else false to "Global Home action failed."
+    }
+
+    fun capturePrunedUiSnapshot(): Pair<String, List<PrunedUiNode>>? {
+        val root = selectTargetWindowRoot() ?: run {
+            latestPrunedTargets.set(emptyList())
+            return null
+        }
+        val pkg = safeNodeOp("") { root.packageName?.toString().orEmpty() }
+        val rawNodes = ArrayList<PrunedUiNode>(64)
+        val pinnedByKey = LinkedHashMap<Triple<String, String, String>, PinnedUiTarget>()
+        val queue = ArrayDeque<AccessibilityNodeInfo>()
+        queue.addLast(root)
+        var visited = 0
+
+        while (queue.isNotEmpty() && visited < MAX_TRAVERSAL_NODES && rawNodes.size < 120) {
+            val node = queue.removeFirst()
+            visited++
+            if (isSensitivePasswordNode(node)) continue
+
+            if (safeNodeOp(false) { node.isVisibleToUser }) {
+                val label = extractNodeLabel(node)
+                val clickable = safeNodeOp(false) { node.isClickable }
+                val scrollable = safeNodeOp(false) { node.isScrollable }
+                val editable = safeNodeOp(false) { node.isEditable }
+                val role = classifyNodeRole(node, clickable, editable, scrollable)
+                val viewId = safeNodeOp<String?>(null) { node.viewIdResourceName?.takeIf { it.isNotBlank() } }
+                val rect = Rect()
+                val boundsValid = safeNodeOp(false) {
+                    node.getBoundsInScreen(rect)
+                    !rect.isEmpty
+                }
+                if (boundsValid && (clickable || editable || scrollable || label.isNotBlank())) {
+                    val boundsStr = "[${rect.left},${rect.top},${rect.right},${rect.bottom}]"
+                    val candidate = PrunedUiNode(
+                        index = rawNodes.size + 1,
+                        viewId = viewId,
+                        label = label,
+                        role = role,
+                        clickable = clickable,
+                        editable = editable,
+                        scrollable = scrollable,
+                        boundsSummary = boundsStr,
+                    )
+                    rawNodes.add(candidate)
+
+                    val nodePkg = safeNodeOp(pkg) {
+                        node.packageName?.toString()?.takeIf { it.isNotBlank() } ?: pkg
+                    }
+                    val nodeClass = safeNodeOp("") { node.className?.toString().orEmpty() }
+                    val cleanLabel = UntrustedObservationSanitizer.sanitizeText(label, maxChars = 120)
+                    val dedupKey = Triple(role, cleanLabel, boundsStr)
+                    pinnedByKey.putIfAbsent(
+                        dedupKey,
+                        PinnedUiTarget(
+                            index = rawNodes.size,
+                            packageName = nodePkg,
+                            viewIdResourceName = viewId,
+                            bounds = Rect(rect),
+                            role = role,
+                            label = label,
+                            editable = editable,
+                            className = nodeClass,
+                        ),
+                    )
+                }
+            }
+
+            val childCount = safeNodeOp(0) { node.childCount }
+            for (i in 0 until childCount) {
+                safeNodeOp<AccessibilityNodeInfo?>(null) { node.getChild(i) }?.let { queue.addLast(it) }
+            }
+        }
+
+        val pruned = UiTreePruner.prune(rawNodes, maxNodes = MAX_VISIBLE_NODES)
+        val alignedTargets = pruned.mapNotNull { prunedNode ->
+            val key = Triple(prunedNode.role, prunedNode.label, prunedNode.boundsSummary)
+            pinnedByKey[key]?.copy(index = prunedNode.index)
+        }
+        latestPrunedTargets.set(alignedTargets)
+        return pkg to pruned
+    }
+
+    fun performClickOnPrunedNode(node: PrunedUiNode): Boolean {
+        val target = resolvePrunedTarget(node) ?: return false
+        val root = selectTargetWindowRoot() ?: return false
+        val activePkg = safeNodeOp("") { root.packageName?.toString().orEmpty() }
+        if (activePkg != target.packageName) return false
+
+        val matched = findPinnedNode(root, target) ?: return false
+        if (isSensitivePasswordNode(matched)) return false
+
+        return safeNodeOp(false) {
+            refreshNodeIfSupported(matched) && performActionUpChain(matched, AccessibilityNodeInfo.ACTION_CLICK)
+        }
+    }
+
+    fun performTypeOnPrunedNode(node: PrunedUiNode, text: String): Boolean {
+        val target = resolvePrunedTarget(node) ?: return false
+        val root = selectTargetWindowRoot() ?: return false
+        val activePkg = safeNodeOp("") { root.packageName?.toString().orEmpty() }
+        if (activePkg != target.packageName) return false
+
+        val matched = findPinnedNode(root, target) ?: return false
+        if (isSensitivePasswordNode(matched)) return false
+
+        val editableNode = findEditableCandidate(matched) ?: return false
+        if (isSensitivePasswordNode(editableNode)) return false
+        if (!safeNodeOp(false) { refreshNodeIfSupported(editableNode) }) return false
+
+        return safeNodeOp(false) {
+            editableNode.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+            val args = Bundle().apply {
+                putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
+            }
+            if (editableNode.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)) {
+                return@safeNodeOp true
+            }
+            performActionUpChain(matched, AccessibilityNodeInfo.ACTION_CLICK)
+            editableNode.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+            editableNode.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+        }
+    }
+
+    fun performBack(): Boolean = safeNodeOp(false) { performGlobalAction(GLOBAL_ACTION_BACK) }
+
+    private fun resolvePrunedTarget(node: PrunedUiNode): PinnedUiTarget? {
+        val stored = latestPrunedTargets.get().firstOrNull {
+            it.index == node.index ||
+                (it.role == node.role &&
+                    it.label == node.label &&
+                    "[${it.bounds.left},${it.bounds.top},${it.bounds.right},${it.bounds.bottom}]" == node.boundsSummary)
+        }
+        if (stored != null) return stored
+
+        val parsedRect = parseBoundsRect(node.boundsSummary) ?: return null
+        val pkg = currentTargetPackageName().orEmpty()
+        if (pkg.isBlank()) return null
+        return PinnedUiTarget(
+            index = node.index,
+            packageName = pkg,
+            viewIdResourceName = node.viewId,
+            bounds = parsedRect,
+            role = node.role,
+            label = node.label,
+            editable = node.editable,
+            className = "",
+        )
+    }
+
+    private fun parseBoundsRect(boundsSummary: String): Rect? {
+        val clean = boundsSummary.trim().removePrefix("[").removeSuffix("]")
+        val parts = clean.split(',').mapNotNull { it.trim().toIntOrNull() }
+        if (parts.size != 4) return null
+        return Rect(parts[0], parts[1], parts[2], parts[3]).takeIf { !it.isEmpty }
     }
 
     private inline fun <T> safeNodeOp(fallback: T, block: () -> T): T =
