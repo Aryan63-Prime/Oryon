@@ -43,6 +43,7 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
@@ -112,6 +113,7 @@ import com.oryon.ai.ui.components.ChatSession
 import com.oryon.ai.ui.components.OryonAtmosphereBackground
 import com.oryon.ai.ui.components.OryonAttachment
 import com.oryon.ai.ui.components.OryonGlassComposer
+import com.oryon.ai.ui.components.OryonLiveVoiceOverlay
 import com.oryon.ai.ui.components.OryonMode
 import com.oryon.ai.ui.components.OryonTopBar
 import com.oryon.ai.ui.components.ProcessTextQuickStrip
@@ -137,6 +139,8 @@ import com.oryon.ai.ui.theme.OryonColors
 import com.oryon.ai.ui.theme.OryonComfortState
 import com.oryon.ai.ui.theme.OryonMotionTokens
 import com.oryon.ai.ui.theme.OryonTheme
+import com.oryon.ai.voice.AudioScribeSession
+import com.oryon.ai.voice.StreamingSentenceBuffer
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -165,6 +169,12 @@ private enum class AppScreen {
     CHAT,
     ACTIVITY,
     COMFORT,
+}
+
+private enum class PendingAudioPermissionAction {
+    VOICE_CLIP,
+    LIVE_VOICE,
+    AUDIO_SCRIBE,
 }
 
 internal data class CachedModelSpec(
@@ -320,6 +330,14 @@ fun OryonApp(
 
     var isRecordingVoice by remember { mutableStateOf(false) }
     var voiceElapsedMs by remember { mutableLongStateOf(0L) }
+    var liveVoiceActive by remember { mutableStateOf(false) }
+    var liveVoiceListening by remember { mutableStateOf(false) }
+    var audioScribeActive by remember { mutableStateOf(false) }
+    var autoSpeakTts by remember { mutableStateOf(true) }
+    var livePartialTranscript by remember { mutableStateOf("") }
+    var scribeWordCount by remember { mutableIntStateOf(0) }
+    var activeScribeSession by remember { mutableStateOf(AudioScribeSession()) }
+    val ttsSpeaking by controller.offlineTts.isSpeaking.collectAsState()
     var pendingCameraPhotoPath by rememberSaveable { mutableStateOf<String?>(null) }
     var accessibilityEnabled by remember {
         mutableStateOf(OryonAccessibilityService.isServiceEnabled(context))
@@ -688,6 +706,7 @@ fun OryonApp(
         if (isGenerating || engineLifecycleState == EngineLifecycleState.GENERATING) {
             engineLifecycleState = EngineLifecycleState.CANCELLING
         }
+        controller.offlineTts.stopImmediately()
         npuEngine.cancelPendingConfirmations()
         when (activeRuntime) {
             ActiveRuntime.LITERT_NPU -> npuEngine.cancel()
@@ -1253,6 +1272,11 @@ fun OryonApp(
                 }
                 runCatching { npuEngine.setAgentListener(null) }
                 runCatching { npuEngine.close() }
+                liveVoiceActive = false
+                liveVoiceListening = false
+                audioScribeActive = false
+                runCatching { controller.offlineStt.destroy() }
+                runCatching { controller.offlineTts.shutdown() }
             }
         }
         onRegisterDestroyCleanup(runIdempotentCleanup)
@@ -1825,12 +1849,137 @@ fun OryonApp(
         }
     }
 
+    lateinit var submitLiveVoicePrompt: (String) -> Unit
+
+    fun beginLiveListeningPass(language: UserLanguage = LanguageMirrorDetector.detect(inputText)) {
+        if (!liveVoiceActive) return
+        if (!controller.offlineStt.isAvailable()) {
+            liveVoiceActive = false
+            liveVoiceListening = false
+            Toast.makeText(context, "Offline speech recognition unavailable", Toast.LENGTH_SHORT).show()
+            return
+        }
+        controller.offlineTts.stopImmediately()
+        livePartialTranscript = ""
+        val started = controller.offlineStt.startListening(
+            language = language,
+            onPartial = { partial ->
+                livePartialTranscript = partial
+            },
+            onFinal = { spoken ->
+                liveVoiceListening = false
+                livePartialTranscript = ""
+                if (liveVoiceActive && spoken.isNotBlank()) {
+                    submitLiveVoicePrompt(spoken)
+                }
+            },
+            onError = { errMsg ->
+                liveVoiceListening = false
+                livePartialTranscript = errMsg
+            },
+        )
+        liveVoiceListening = started
+    }
+
+    fun beginAudioScribePass(language: UserLanguage = LanguageMirrorDetector.detect(inputText)) {
+        if (!audioScribeActive) return
+        if (!controller.offlineStt.isAvailable()) {
+            audioScribeActive = false
+            Toast.makeText(context, "Offline speech recognition unavailable", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val started = controller.offlineStt.startListening(
+            language = language,
+            onPartial = { partial ->
+                livePartialTranscript = partial
+            },
+            onFinal = { spoken ->
+                if (audioScribeActive) {
+                    activeScribeSession.appendSegment(spoken)
+                    scribeWordCount = activeScribeSession.wordCount()
+                    livePartialTranscript = activeScribeSession.currentTranscript().takeLast(140)
+                    scope.launch(Dispatchers.Main) {
+                        delay(150L)
+                        if (audioScribeActive) beginAudioScribePass(language)
+                    }
+                }
+            },
+            onError = { errMsg ->
+                if (!audioScribeActive) return@startListening
+                if (errMsg == "No speech detected" || errMsg == "Speech timeout") {
+                    scope.launch(Dispatchers.Main) {
+                        delay(200L)
+                        if (audioScribeActive) beginAudioScribePass(language)
+                    }
+                } else {
+                    livePartialTranscript = errMsg
+                    audioScribeActive = false
+                }
+            },
+        )
+        if (!started) {
+            audioScribeActive = false
+        }
+    }
+
+    fun stopLiveVoiceMode() {
+        liveVoiceActive = false
+        liveVoiceListening = false
+        livePartialTranscript = ""
+        controller.offlineStt.stopListening()
+        controller.offlineTts.stopImmediately()
+    }
+
+    fun interruptLiveSpeechAndListen() {
+        if (isGenerating) {
+            cancelActiveGeneration()
+        } else {
+            controller.offlineTts.stopImmediately()
+        }
+        if (!liveVoiceActive) liveVoiceActive = true
+        beginLiveListeningPass()
+    }
+
+    suspend fun saveAndStopAudioScribe(): RememberOutcome {
+        withContext(Dispatchers.Main) {
+            audioScribeActive = false
+            livePartialTranscript = ""
+            controller.offlineStt.stopListening()
+        }
+        val sessionToSave = activeScribeSession
+        val outcome = withContext(Dispatchers.IO) {
+            sessionToSave.saveToSecondBrain(secondBrainRepository)
+        }
+        val updatedCount = secondBrainRepository.count()
+        withContext(Dispatchers.Main) {
+            memoryCount = updatedCount
+            scribeWordCount = 0
+            activeScribeSession = AudioScribeSession()
+        }
+        return outcome
+    }
+
     var hasAskedAudioPermission by remember { mutableStateOf(false) }
+    var pendingAudioPermissionAction by remember { mutableStateOf(PendingAudioPermissionAction.VOICE_CLIP) }
     val audioPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission(),
     ) { granted: Boolean ->
         if (granted) {
-            startVoiceCapture()
+            when (pendingAudioPermissionAction) {
+                PendingAudioPermissionAction.VOICE_CLIP -> startVoiceCapture()
+                PendingAudioPermissionAction.LIVE_VOICE -> {
+                    liveVoiceActive = true
+                    controller.offlineTts.ensureInitialized()
+                    beginLiveListeningPass()
+                }
+                PendingAudioPermissionAction.AUDIO_SCRIBE -> {
+                    activeScribeSession = AudioScribeSession()
+                    scribeWordCount = 0
+                    livePartialTranscript = ""
+                    audioScribeActive = true
+                    beginAudioScribePass()
+                }
+            }
         } else {
             val activity = context as? ComponentActivity
             val permanentlyDenied = hasAskedAudioPermission &&
@@ -1892,6 +2041,7 @@ fun OryonApp(
         if (audioRecorder.hasRecordPermission()) {
             startVoiceCapture()
         } else {
+            pendingAudioPermissionAction = PendingAudioPermissionAction.VOICE_CLIP
             hasAskedAudioPermission = true
             audioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
         }
@@ -2186,6 +2336,167 @@ fun OryonApp(
                                 stats = "Router · ${route.latencyMs} ms · 0 tok",
                                 modelName = if (modelReady) loadedModelFileName else "Oryon Second Brain",
                                 acceleratorName = "ML-KEM-768 · 0 tok",
+                                steps = doneSteps,
+                            )
+                            runCatching { listState.animateScrollToItem(replyIdx) }
+                        }
+                        upsertActiveSession()
+                    }
+                    return@launch
+                }
+
+                if (spec.toolName == "live_voice_toggle") {
+                    val reqAction = spec.args["action"].orEmpty().ifBlank { "toggle" }
+                    val replyText = withContext(Dispatchers.Main) {
+                        val turningOff = reqAction == "off" || (reqAction == "toggle" && liveVoiceActive)
+                        if (turningOff) {
+                            stopLiveVoiceMode()
+                            LanguageMirrorDetector.formatHardwareConfirmation(
+                                language = route.language,
+                                englishText = "Oryon Live voice mode stopped.",
+                                hinglishText = "Oryon Live voice mode band kar diya.",
+                                hindiText = "Oryon Live वॉइस मोड बंद कर दिया गया।",
+                            )
+                        } else if (!audioRecorder.hasRecordPermission()) {
+                            pendingAudioPermissionAction = PendingAudioPermissionAction.LIVE_VOICE
+                            hasAskedAudioPermission = true
+                            audioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                            LanguageMirrorDetector.formatHardwareConfirmation(
+                                language = route.language,
+                                englishText = "Grant microphone permission to start Oryon Live offline voice mode.",
+                                hinglishText = "Oryon Live offline voice shuru karne ke liye microphone permission dein.",
+                                hindiText = "Oryon Live ऑफ़लाइन वॉइस शुरू करने के लिए माइक्रोफ़ोन अनुमति दें।",
+                            )
+                        } else if (!controller.offlineStt.isAvailable()) {
+                            LanguageMirrorDetector.formatHardwareConfirmation(
+                                language = route.language,
+                                englishText = "Offline speech recognition is unavailable on this device.",
+                                hinglishText = "Is device par offline speech recognition available nahi hai.",
+                                hindiText = "इस डिवाइस पर ऑफ़लाइन स्पीच रिकग्निशन उपलब्ध नहीं है।",
+                            )
+                        } else {
+                            if (audioScribeActive) {
+                                audioScribeActive = false
+                                controller.offlineStt.stopListening()
+                            }
+                            liveVoiceActive = true
+                            controller.offlineTts.ensureInitialized()
+                            beginLiveListeningPass(route.language)
+                            LanguageMirrorDetector.formatHardwareConfirmation(
+                                language = route.language,
+                                englishText = "Oryon Live offline voice active — listening now.",
+                                hinglishText = "Oryon Live offline voice chalu hai — ab boliye.",
+                                hindiText = "Oryon Live ऑफ़लाइन वॉइस सक्रिय है — अब बोलिए।",
+                            )
+                        }
+                    }
+                    if (generationEpoch.get() != myGenEpoch || !isActive) return@launch
+                    val doneSteps = composeDirectSteps(
+                        RuntimeStep(
+                            title = "Live Voice · 0 tok",
+                            detail = if (liveVoiceActive) "Offline STT + streaming TTS" else "Stopped",
+                            status = StepStatus.COMPLETED,
+                        ),
+                    )
+                    withContext(Dispatchers.Main) {
+                        if (generationEpoch.get() != myGenEpoch) return@withContext
+                        if (replyIdx in messages.indices) {
+                            messages[replyIdx] = messages[replyIdx].copy(
+                                text = replyText,
+                                stats = "Live Voice · ${route.latencyMs} ms · 0 tok",
+                                modelName = if (modelReady) loadedModelFileName else "Oryon Live Voice",
+                                acceleratorName = "Offline STT/TTS · 0 tok",
+                                steps = doneSteps,
+                            )
+                            runCatching { listState.animateScrollToItem(replyIdx) }
+                        }
+                        upsertActiveSession()
+                    }
+                    return@launch
+                }
+
+                if (spec.toolName == "audio_scribe_toggle") {
+                    val reqAction = spec.args["action"].orEmpty().ifBlank { "toggle" }
+                    val shouldStop = reqAction == "stop" || (reqAction == "toggle" && audioScribeActive)
+                    val replyText = if (shouldStop) {
+                        when (val outcome = saveAndStopAudioScribe()) {
+                            is RememberOutcome.Saved,
+                            is RememberOutcome.UpdatedDuplicate -> LanguageMirrorDetector.formatHardwareConfirmation(
+                                language = route.language,
+                                englishText = "Saved Audio Scribe transcript to PQC-encrypted Second Brain.",
+                                hinglishText = "Audio Scribe transcript PQC-encrypted Second Brain mein save kar diya.",
+                                hindiText = "Audio Scribe ट्रांसक्रिप्ट PQC-एन्क्रिप्टेड Second Brain में सहेज दिया गया।",
+                            )
+                            is RememberOutcome.RejectedPrivacy -> LanguageMirrorDetector.formatHardwareConfirmation(
+                                language = route.language,
+                                englishText = "Audio Scribe stopped; transcript blocked by Privacy Filter: ${outcome.reason}",
+                                hinglishText = "Audio Scribe band; Privacy Filter ne sensitive transcript block kar diya: ${outcome.reason}",
+                                hindiText = "Audio Scribe बंद; गोपनीयता फ़िल्टर द्वारा संवेदनशील ट्रांसक्रिप्ट रोका गया: ${outcome.reason}",
+                            )
+                            is RememberOutcome.Rejected -> LanguageMirrorDetector.formatHardwareConfirmation(
+                                language = route.language,
+                                englishText = "Audio Scribe stopped; Second Brain vault locked: ${outcome.reason}",
+                                hinglishText = "Audio Scribe band; Second Brain vault locked hai: ${outcome.reason}",
+                                hindiText = "Audio Scribe बंद; Second Brain वॉल्ट लॉक है: ${outcome.reason}",
+                            )
+                            RememberOutcome.EmptyOrTooShort -> LanguageMirrorDetector.formatHardwareConfirmation(
+                                language = route.language,
+                                englishText = "Audio Scribe stopped (no spoken words recorded).",
+                                hinglishText = "Audio Scribe band kar diya (koi speech record nahi hui).",
+                                hindiText = "Audio Scribe बंद कर दिया गया (कोई वाणी रिकॉर्ड नहीं हुई)।",
+                            )
+                        }
+                    } else {
+                        withContext(Dispatchers.Main) {
+                            if (!audioRecorder.hasRecordPermission()) {
+                                pendingAudioPermissionAction = PendingAudioPermissionAction.AUDIO_SCRIBE
+                                hasAskedAudioPermission = true
+                                audioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                                LanguageMirrorDetector.formatHardwareConfirmation(
+                                    language = route.language,
+                                    englishText = "Grant microphone permission to start Audio Scribe.",
+                                    hinglishText = "Audio Scribe shuru karne ke liye microphone permission dein.",
+                                    hindiText = "Audio Scribe शुरू करने के लिए माइक्रोफ़ोन अनुमति दें।",
+                                )
+                            } else if (!controller.offlineStt.isAvailable()) {
+                                LanguageMirrorDetector.formatHardwareConfirmation(
+                                    language = route.language,
+                                    englishText = "Offline speech recognition is unavailable on this device.",
+                                    hinglishText = "Is device par offline speech recognition available nahi hai.",
+                                    hindiText = "इस डिवाइस पर ऑफ़लाइन स्पीच रिकग्निशन उपलब्ध नहीं है।",
+                                )
+                            } else {
+                                if (liveVoiceActive) stopLiveVoiceMode()
+                                activeScribeSession = AudioScribeSession()
+                                scribeWordCount = 0
+                                livePartialTranscript = ""
+                                audioScribeActive = true
+                                beginAudioScribePass(route.language)
+                                LanguageMirrorDetector.formatHardwareConfirmation(
+                                    language = route.language,
+                                    englishText = "Audio Scribe started — listening offline. Use /scribe stop or Save & Stop when done.",
+                                    hinglishText = "Audio Scribe chalu ho gaya hai — offline sun raha hoon. Save karne ke liye /scribe stop ya Save & Stop dabayein.",
+                                    hindiText = "Audio Scribe शुरू हो गया है — ऑफ़लाइन सुन रहा है। सहेजने के लिए /scribe stop या Save & Stop दबाएं।",
+                                )
+                            }
+                        }
+                    }
+                    if (generationEpoch.get() != myGenEpoch || !isActive) return@launch
+                    val doneSteps = composeDirectSteps(
+                        RuntimeStep(
+                            title = if (shouldStop) "Audio Scribe · Saved / Stopped" else "Audio Scribe · Recording",
+                            detail = "ML-KEM-768 PQC Second Brain · 0 tok",
+                            status = StepStatus.COMPLETED,
+                        ),
+                    )
+                    withContext(Dispatchers.Main) {
+                        if (generationEpoch.get() != myGenEpoch) return@withContext
+                        if (replyIdx in messages.indices) {
+                            messages[replyIdx] = messages[replyIdx].copy(
+                                text = replyText,
+                                stats = "Audio Scribe · ${route.latencyMs} ms · 0 tok",
+                                modelName = if (modelReady) loadedModelFileName else "Oryon Audio Scribe",
+                                acceleratorName = "Offline STT · PQC · 0 tok",
                                 steps = doneSteps,
                             )
                             runCatching { listState.animateScrollToItem(replyIdx) }
@@ -2774,6 +3085,9 @@ fun OryonApp(
             val textBuf = StringBuilder()
             val thoughtBuf = StringBuilder()
             val dirtyFlag = AtomicBoolean(false)
+            val sentenceBuffer = StreamingSentenceBuffer()
+            val ttsTurnLanguage = LanguageMirrorDetector.detect(modelPrompt)
+            var ttsEmittedAnySentence = false
 
             val agentLock = Any()
             val liveAgentSteps = mutableListOf<RuntimeStep>()
@@ -2892,13 +3206,36 @@ fun OryonApp(
             }
 
             fun appendStreamText(token: String) {
-                synchronized(streamLock) {
+                val readySentences = synchronized(streamLock) {
                     val rem = MAX_CHAT_MSG_CHARS - baseReplyText.length - textBuf.length
                     if (rem > 0) {
                         textBuf.append(if (token.length > rem) token.substring(0, rem) else token)
                     }
+                    if (liveVoiceActive && autoSpeakTts && token.isNotEmpty()) {
+                        sentenceBuffer.append(token).also { if (it.isNotEmpty()) ttsEmittedAnySentence = true }
+                    } else {
+                        emptyList()
+                    }
+                }
+                for (sentence in readySentences) {
+                    controller.offlineTts.speakQueued(sentence, ttsTurnLanguage)
                 }
                 dirtyFlag.set(true)
+            }
+
+            fun flushTurnLiveTts(fallbackText: String, cancelled: Boolean) {
+                if (cancelled) {
+                    synchronized(streamLock) { sentenceBuffer.reset() }
+                    controller.offlineTts.stopImmediately()
+                    return
+                }
+                if (!liveVoiceActive || !autoSpeakTts) return
+                val tailSentence = synchronized(streamLock) { sentenceBuffer.flush() }
+                if (!tailSentence.isNullOrBlank()) {
+                    controller.offlineTts.speakQueued(tailSentence, ttsTurnLanguage)
+                } else if (!ttsEmittedAnySentence && fallbackText.isNotBlank()) {
+                    controller.offlineTts.speakQueued(fallbackText, ttsTurnLanguage)
+                }
             }
 
             fun appendThoughtText(chunk: String) {
@@ -2970,7 +3307,10 @@ fun OryonApp(
                             var lastToolSummary: String? = null
 
                             for (stepIdx in 0 until PromptReActAgent.MAX_REACT_STEPS) {
-                                synchronized(streamLock) { textBuf.setLength(0) }
+                                synchronized(streamLock) {
+                                    textBuf.setLength(0)
+                                    sentenceBuffer.reset()
+                                }
                                 val streamFilter = ReActStreamFilter()
                                 val passRes = npuEngine.generate(
                                     prompt = currentPrompt,
@@ -3037,7 +3377,10 @@ fun OryonApp(
                                     break
                                 }
 
-                                synchronized(streamLock) { textBuf.setLength(0) }
+                                synchronized(streamLock) {
+                                    textBuf.setLength(0)
+                                    sentenceBuffer.reset()
+                                }
                                 dirtyFlag.set(true)
 
                                 val toolResultJson = npuEngine.phoneTools.executePromptToolCall(
@@ -3138,6 +3481,7 @@ fun OryonApp(
                             }
                         }
 
+                        flushTurnLiveTts(finalTxt, cancelled = turnRes.cancelled)
                         uiBatchTicker.cancel()
                         val rawThoughtDelta = synchronized(streamLock) { thoughtBuf.toString().trim() }
                         val finalThought = combineContinuationText(
@@ -3173,11 +3517,8 @@ fun OryonApp(
                             )
                             val finalChanges = synchronized(agentLock) { liveChanges.toList() }
                             val finalVerifiedSpecs = synchronized(agentLock) { liveVerifiedSpecs.toList() }
-                            if (turnRes.cancelled) {
-                            runCatching { npuEngine.markNeedsHistoryResync() }
-                        }
 
-                        if (turnRes.contextCompacted && !turnRes.recoveryNote.isNullOrBlank()) {
+                            if (turnRes.contextCompacted && !turnRes.recoveryNote.isNullOrBlank()) {
                                 statusText = "$loadedModelTitle · ${turnRes.recoveryNote}"
                             }
                             if (metrics.decodeTokPerSec > 0.0) {
@@ -3309,7 +3650,10 @@ fun OryonApp(
                             var resolvedTxt = ""
                             var lastToolSummary: String? = null
                             for (stepIdx in 0 until PromptReActAgent.MAX_REACT_STEPS) {
-                                synchronized(streamLock) { textBuf.setLength(0) }
+                                synchronized(streamLock) {
+                                    textBuf.setLength(0)
+                                    sentenceBuffer.reset()
+                                }
                                 val streamFilter = ReActStreamFilter()
                                 val (rawStats, passRaw, statsWithTtft) = executeRustPass(
                                     promptForPass = currentPrompt,
@@ -3370,7 +3714,10 @@ fun OryonApp(
                                     break
                                 }
 
-                                synchronized(streamLock) { textBuf.setLength(0) }
+                                synchronized(streamLock) {
+                                    textBuf.setLength(0)
+                                    sentenceBuffer.reset()
+                                }
                                 dirtyFlag.set(true)
 
                                 val toolResultJson = npuEngine.phoneTools.executePromptToolCall(
@@ -3428,6 +3775,8 @@ fun OryonApp(
                             }
                         }
 
+                        val rustCancelled = lastRawStats?.contains("cancelled", ignoreCase = true) == true
+                        flushTurnLiveTts(finalTxt, cancelled = rustCancelled)
                         uiBatchTicker.cancel()
                         withContext(Dispatchers.Main) {
                             if (generationEpoch.get() != myGenEpoch) return@withContext
@@ -4048,6 +4397,8 @@ fun OryonApp(
         }
     }
 
+    submitLiveVoicePrompt = { spoken -> sendPrompt(overridePrompt = spoken) }
+
     fun clearChatAndConversation(allowDuringModelLoad: Boolean = false) {
         if (isGenerating || (!allowDuringModelLoad && isLoadingModel)) return
         predictivePrefillController.invalidateWarmState()
@@ -4417,7 +4768,7 @@ fun OryonApp(
                                         SlashCommandPopup(
                                             suggestions = slashSuggestions,
                                             onSelect = { spec ->
-                                                inputText = if (spec.command in setOf("/status", "/device", "/screen", "/read", "/eyes", "/vision")) {
+                                                inputText = if (spec.command in setOf("/status", "/device", "/screen", "/read", "/eyes", "/vision", "/docs", "/live", "/scribe")) {
                                                     spec.command
                                                 } else {
                                                     "${spec.command} "
@@ -4426,6 +4777,43 @@ fun OryonApp(
                                             modifier = Modifier.padding(horizontal = 20.dp, vertical = 4.dp),
                                         )
                                     }
+                                    OryonLiveVoiceOverlay(
+                                        liveVoiceActive = liveVoiceActive,
+                                        audioScribeActive = audioScribeActive,
+                                        isListening = liveVoiceListening,
+                                        isTtsSpeaking = ttsSpeaking,
+                                        isGenerating = isGenerating,
+                                        autoSpeakTts = autoSpeakTts,
+                                        scribeWordCount = scribeWordCount,
+                                        partialTranscript = livePartialTranscript,
+                                        accentColor = accentColor,
+                                        onInterruptAndListen = { interruptLiveSpeechAndListen() },
+                                        onToggleAutoSpeakTts = {
+                                            autoSpeakTts = !autoSpeakTts
+                                            if (!autoSpeakTts) controller.offlineTts.stopImmediately()
+                                        },
+                                        onSaveAndStopScribe = {
+                                            scope.launch {
+                                                val lang = LanguageMirrorDetector.detect(activeScribeSession.currentTranscript())
+                                                val outcome = saveAndStopAudioScribe()
+                                                val msg = when (outcome) {
+                                                    is RememberOutcome.Saved,
+                                                    is RememberOutcome.UpdatedDuplicate -> LanguageMirrorDetector.formatHardwareConfirmation(
+                                                        language = lang,
+                                                        englishText = "Saved Audio Scribe transcript to Second Brain",
+                                                        hinglishText = "Audio Scribe transcript Second Brain mein save ho gaya",
+                                                        hindiText = "Audio Scribe ट्रांसक्रिप्ट Second Brain में सहेजा गया",
+                                                    )
+                                                    is RememberOutcome.RejectedPrivacy -> outcome.reason
+                                                    is RememberOutcome.Rejected -> outcome.reason
+                                                    RememberOutcome.EmptyOrTooShort -> "Audio Scribe stopped"
+                                                }
+                                                Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                                            }
+                                        },
+                                        onEndLiveVoice = { stopLiveVoiceMode() },
+                                        modifier = Modifier.padding(bottom = 6.dp),
+                                    )
                                     if (processTextSnippet != null && !isGenerating && inputText.isNotBlank()) {
                                         ProcessTextQuickStrip(
                                             accentColor = accentColor,

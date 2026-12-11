@@ -101,6 +101,20 @@ object SlashCommandRegistry {
             description = "Zero-token calibrated Boolean, Choice, or Score decision",
             riskLevel = ActionRiskLevel.SAFE_READ_ONLY,
         ),
+        SlashCommandSpec(
+            command = "/live",
+            aliases = emptyList(),
+            usage = "/live [off]",
+            description = "Start/stop Oryon Live offline voice conversation (STT + streaming TTS)",
+            riskLevel = ActionRiskLevel.SAFE_READ_ONLY,
+        ),
+        SlashCommandSpec(
+            command = "/scribe",
+            aliases = emptyList(),
+            usage = "/scribe [stop]",
+            description = "Start/stop offline Audio Scribe memo -> PQC Second Brain",
+            riskLevel = ActionRiskLevel.SAFE_READ_ONLY,
+        ),
     )
 
     fun isBuiltInCommand(slashName: String): Boolean {
@@ -423,6 +437,42 @@ object SlashCommandRegistry {
                         mapOf("mode" to mode, "prompt" to question, "options" to optionsJoined),
                     ),
                     rationale = "Instant zero-token decision command",
+                )
+            }
+            "/live" -> {
+                val arg = trimmed.drop(cmd.length).trim().lowercase()
+                val action = when (arg) {
+                    "off", "stop" -> "off"
+                    "" -> "toggle"
+                    else -> return null
+                }
+                DecisionRouteResult(
+                    intent = RouteIntent.DIRECT_TOOL,
+                    riskLevel = ActionRiskLevel.SAFE_READ_ONLY,
+                    confidence = 1.0f,
+                    language = language,
+                    tier = RouterTier.SLASH_COMMAND,
+                    latencyMs = elapsedMs,
+                    directTool = ToolDispatchSpec("live_voice_toggle", mapOf("action" to action)),
+                    rationale = "Oryon Live offline voice toggle",
+                )
+            }
+            "/scribe" -> {
+                val arg = trimmed.drop(cmd.length).trim().lowercase()
+                val action = when (arg) {
+                    "stop", "save", "off" -> "stop"
+                    "" -> "toggle"
+                    else -> return null
+                }
+                DecisionRouteResult(
+                    intent = RouteIntent.DIRECT_TOOL,
+                    riskLevel = ActionRiskLevel.SAFE_READ_ONLY,
+                    confidence = 1.0f,
+                    language = language,
+                    tier = RouterTier.SLASH_COMMAND,
+                    latencyMs = elapsedMs,
+                    directTool = ToolDispatchSpec("audio_scribe_toggle", mapOf("action" to action)),
+                    rationale = "Offline Audio Scribe toggle",
                 )
             }
             else -> null

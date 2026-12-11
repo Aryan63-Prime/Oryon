@@ -21,6 +21,8 @@ import com.oryon.ai.memory.SwappableEmbeddingProvider
 import com.oryon.ai.server.EdgeServerAuth
 import com.oryon.ai.server.LocalEdgeServer
 import com.oryon.ai.ui.components.ChatSession
+import com.oryon.ai.voice.OryonOfflineStt
+import com.oryon.ai.voice.OryonOfflineTts
 import kotlinx.coroutines.CoroutineScope
 import org.json.JSONObject
 
@@ -57,6 +59,8 @@ class OryonRuntimeController(
     val chatSessionStore: ChatSessionStore = ChatSessionStore,
     val npuEngine: NpuLiteRtEngine = NpuLiteRtEngine(context.applicationContext),
     val audioRecorder: LocalAudioRecorder = LocalAudioRecorder(context.applicationContext),
+    val offlineTts: OryonOfflineTts = OryonOfflineTts(context.applicationContext),
+    val offlineStt: OryonOfflineStt = OryonOfflineStt(context.applicationContext),
 ) {
     private val appContext = context.applicationContext
 
