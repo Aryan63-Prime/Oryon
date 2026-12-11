@@ -87,6 +87,13 @@ object SlashCommandRegistry {
             description = "Capture privacy-masked Dual-Eyes SoM screenshot",
             riskLevel = ActionRiskLevel.SAFE_READ_ONLY,
         ),
+        SlashCommandSpec(
+            command = "/decide",
+            aliases = emptyList(),
+            usage = "/decide <prompt> | opt1, opt2  (or /decide score <prompt>)",
+            description = "Zero-token calibrated Boolean, Choice, or Score decision",
+            riskLevel = ActionRiskLevel.SAFE_READ_ONLY,
+        ),
     )
 
     fun isBuiltInCommand(slashName: String): Boolean {
@@ -322,6 +329,46 @@ object SlashCommandRegistry {
                     latencyMs = elapsedMs,
                     directTool = ToolDispatchSpec("capture_annotated_screen", args),
                     rationale = "Live Dual-Eyes Set-of-Mark capture",
+                )
+            }
+            "/decide" -> {
+                val raw = trimmed.drop(cmd.length).trim()
+                if (raw.isEmpty()) return null
+                val pipeIdx = raw.indexOf('|')
+                val mode: String
+                val question: String
+                val optionsJoined: String
+                if (pipeIdx >= 0) {
+                    val qPart = raw.substring(0, pipeIdx).trim()
+                    val optsPart = raw.substring(pipeIdx + 1)
+                    val parsedOpts = optsPart.split(',').map { it.trim() }.filter { it.isNotEmpty() }
+                    if (qPart.isEmpty() || parsedOpts.size < 2) return null
+                    mode = "choice"
+                    question = qPart
+                    optionsJoined = parsedOpts.joinToString(",")
+                } else if (raw.startsWith("score ", ignoreCase = true)) {
+                    val qPart = raw.drop(6).trim()
+                    if (qPart.isEmpty()) return null
+                    mode = "score"
+                    question = qPart
+                    optionsJoined = ""
+                } else {
+                    mode = "yesno"
+                    question = raw
+                    optionsJoined = ""
+                }
+                DecisionRouteResult(
+                    intent = RouteIntent.DIRECT_TOOL,
+                    riskLevel = ActionRiskLevel.SAFE_READ_ONLY,
+                    confidence = 0.99f,
+                    language = language,
+                    tier = RouterTier.SLASH_COMMAND,
+                    latencyMs = elapsedMs,
+                    directTool = ToolDispatchSpec(
+                        "local_decide",
+                        mapOf("mode" to mode, "prompt" to question, "options" to optionsJoined),
+                    ),
+                    rationale = "Instant zero-token decision command",
                 )
             }
             else -> null

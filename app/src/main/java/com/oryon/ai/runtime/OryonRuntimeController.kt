@@ -7,6 +7,7 @@ import com.oryon.ai.NpuLiteRtEngine
 import com.oryon.ai.agent.CalibratedEmbeddingDecisionScorer
 import com.oryon.ai.agent.CompiledWorkflow
 import com.oryon.ai.agent.NeuralOsRouter
+import com.oryon.ai.agent.OryonDecisionEngine
 import com.oryon.ai.agent.SlashCommandRegistry
 import com.oryon.ai.agent.WorkflowStore
 import com.oryon.ai.crypto.OryonPqcEnvelopeCipher
@@ -51,6 +52,9 @@ class OryonRuntimeController(
     val audioRecorder: LocalAudioRecorder = LocalAudioRecorder(context.applicationContext),
 ) {
     private val appContext = context.applicationContext
+
+    val decisionEngine: OryonDecisionEngine = OryonDecisionEngine(secondBrainEmbedder)
+    val thinkingEscalator: AdaptiveThinkingEscalator = AdaptiveThinkingEscalator(decisionEngine)
 
     val neuralOsRouter: NeuralOsRouter = NeuralOsRouter(
         neuralScorer = CalibratedEmbeddingDecisionScorer(secondBrainEmbedder),

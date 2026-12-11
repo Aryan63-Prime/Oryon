@@ -7,6 +7,7 @@ import android.content.Intent
 import android.provider.Settings
 import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
+import com.oryon.ai.agent.OryonDecisionEngine
 import com.oryon.ai.crypto.OryonPqcVault
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -224,13 +225,20 @@ class OryonNotificationMemoryService : NotificationListenerService() {
 
         val sourceLabel = resolveAppLabel(appCtx, pkg)
         val repo = SecondBrainRuntime.getRepository(appCtx)
+        val classifier = SmartNotificationClassifier(
+            OryonDecisionEngine(SecondBrainRuntime.getEmbedder(appCtx)),
+        )
+        val postedAt = sbn.postTime.takeIf { it > 0L } ?: System.currentTimeMillis()
         serviceScope.launch {
+            val classification = classifier.classify(combined, pkg)
+            if (!classification.shouldIndex) return@launch
             repo.remember(
                 text = combined,
                 source = MemorySource.NOTIFICATION,
                 sourceLabel = sourceLabel,
                 sourcePackage = pkg,
-                nowMs = sbn.postTime.takeIf { it > 0L } ?: System.currentTimeMillis(),
+                nowMs = postedAt,
+                tags = listOf("notification", "cat:${classification.category.name.lowercase()}"),
             )
         }
     }

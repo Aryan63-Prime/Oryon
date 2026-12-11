@@ -40,6 +40,7 @@ class SecondBrainRepository(
         sourceLabel: String = "",
         sourcePackage: String? = null,
         nowMs: Long = System.currentTimeMillis(),
+        tags: List<String> = emptyList(),
     ): RememberOutcome {
         val cleanText = text.trim().take(MAX_ENTRY_CHARS)
         val rejection = MemoryPrivacyFilter.rejectionReason(cleanText, sourcePackage)
@@ -52,6 +53,7 @@ class SecondBrainRepository(
         }
 
         val vec = embedder.embed(cleanText).toList()
+        val cleanTags = tags.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
 
         return repoMutex.withLock {
             ensureHydratedLocked()
@@ -68,11 +70,13 @@ class SecondBrainRepository(
             val resultEntry: MemoryEntry
             val outcome: RememberOutcome
             if (existingIdx >= 0) {
+                val mergedTags = (entries[existingIdx].tags + cleanTags).distinct()
                 val updated = entries[existingIdx].copy(
                     text = cleanText,
                     sourceLabel = sourceLabel.ifBlank { entries[existingIdx].sourceLabel },
                     timestampMs = nowMs,
                     embedding = vec,
+                    tags = mergedTags,
                 )
                 entries.removeAt(existingIdx)
                 entries.add(0, updated)
@@ -86,6 +90,7 @@ class SecondBrainRepository(
                     sourceLabel = sourceLabel.take(80),
                     timestampMs = nowMs,
                     embedding = vec,
+                    tags = cleanTags,
                 )
                 entries.add(0, created)
                 resultEntry = created

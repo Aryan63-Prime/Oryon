@@ -199,7 +199,19 @@ class OryonAccessibilityService : AccessibilityService() {
                     nodes = emptyList(),
                 )
             }
-            return svc.readActiveScreenSnapshot()
+            return svc.readActiveScreenSnapshot(updatePinnedTargets = true)
+        }
+
+        fun peekActiveScreenSnapshot(context: Context): ActiveScreenSnapshot {
+            val svc = instance
+            if (svc == null || !isServiceEnabled(context)) {
+                return ActiveScreenSnapshot(
+                    enabled = false,
+                    packageName = "",
+                    nodes = emptyList(),
+                )
+            }
+            return svc.readActiveScreenSnapshot(updatePinnedTargets = false)
         }
 
         fun verifyPinnedTarget(
@@ -408,10 +420,12 @@ class OryonAccessibilityService : AccessibilityService() {
             safeNodeOp<String?>(null) { root.packageName?.toString()?.takeIf { it.isNotBlank() } }
         }
 
-    fun readActiveScreenSnapshot(): ActiveScreenSnapshot {
+    fun readActiveScreenSnapshot(updatePinnedTargets: Boolean = true): ActiveScreenSnapshot {
         val root = selectTargetWindowRoot()
         if (root == null) {
-            latestSnapshotTargets.set(emptyList())
+            if (updatePinnedTargets) {
+                latestSnapshotTargets.set(emptyList())
+            }
             return ActiveScreenSnapshot(
                 enabled = true,
                 packageName = "",
@@ -513,7 +527,9 @@ class OryonAccessibilityService : AccessibilityService() {
             }
         }
 
-        latestSnapshotTargets.set(pinnedTargets)
+        if (updatePinnedTargets) {
+            latestSnapshotTargets.set(pinnedTargets)
+        }
         val snap = ActiveScreenSnapshot(
             enabled = true,
             packageName = pkg,
@@ -521,7 +537,7 @@ class OryonAccessibilityService : AccessibilityService() {
             skippedPasswordCount = skippedPasswords,
             sensitiveRects = sensitiveRects,
         )
-        if (pkg.isNotBlank()) {
+        if (updatePinnedTargets && pkg.isNotBlank()) {
             recentNonOryonSnapshot.set(System.currentTimeMillis() to snap)
         }
         return snap

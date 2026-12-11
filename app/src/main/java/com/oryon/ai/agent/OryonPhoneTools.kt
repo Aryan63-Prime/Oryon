@@ -23,6 +23,7 @@ import android.provider.Settings
 import com.google.ai.edge.litertlm.Tool
 import com.google.ai.edge.litertlm.ToolParam
 import com.google.ai.edge.litertlm.ToolSet
+import com.oryon.ai.memory.SecondBrainRuntime
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeoutOrNull
@@ -53,6 +54,10 @@ import kotlin.math.tan
  * confirmation gates before external actions and reversible receipts for local changes.
  */
 class OryonPhoneTools(private val context: Context) : ToolSet {
+
+    private val uiActionVerifier: UiActionVerifier by lazy {
+        UiActionVerifier(OryonDecisionEngine(SecondBrainRuntime.getEmbedder(context.applicationContext)))
+    }
 
     companion object {
         private const val CONFIRM_TIMEOUT_MS = 60_000L
@@ -1177,6 +1182,8 @@ class OryonPhoneTools(private val context: Context) : ToolSet {
             settleDelayMs = 450L,
             extraFields = mapOf("clicked_index" to index),
             verifiedSpec = ToolDispatchSpec("click_element", mapOf("index" to index.toString())),
+            verifyUiChange = true,
+            actionSummaryForVerifier = "Tap $targetDesc",
         ) {
             OryonAccessibilityService.performClickByIndex(index)
         }
@@ -1253,6 +1260,8 @@ class OryonPhoneTools(private val context: Context) : ToolSet {
                 "type_text",
                 mapOf("index" to index.toString(), "text" to text),
             ),
+            verifyUiChange = true,
+            actionSummaryForVerifier = "Type into $targetDesc",
         ) {
             OryonAccessibilityService.performTypeTextByIndex(index, text)
         }
@@ -1318,6 +1327,8 @@ class OryonPhoneTools(private val context: Context) : ToolSet {
         settleDelayMs: Long,
         extraFields: Map<String, Any?> = emptyMap(),
         verifiedSpec: ToolDispatchSpec? = null,
+        verifyUiChange: Boolean = false,
+        actionSummaryForVerifier: String = runningTitle,
         action: () -> Pair<Boolean, String>,
     ): Map<String, Any?> {
         val stepId = UUID.randomUUID().toString()
@@ -1340,6 +1351,11 @@ class OryonPhoneTools(private val context: Context) : ToolSet {
             )
         }
 
+        val beforeSnapshot = if (verifyUiChange) {
+            runCatching { OryonAccessibilityService.peekActiveScreenSnapshot(context) }.getOrNull()
+        } else {
+            null
+        }
         val (ok, actionMessage) = runCatching(action).getOrElse { err ->
             false to (err.message ?: failedDetail)
         }
@@ -1347,6 +1363,19 @@ class OryonPhoneTools(private val context: Context) : ToolSet {
             runCatching { Thread.sleep(settleDelayMs) }
         }
         val updated = OryonAccessibilityService.readActiveScreenSnapshot(context)
+        val verification = if (ok && beforeSnapshot != null) {
+            runCatching {
+                runBlocking {
+                    uiActionVerifier.verifyAction(
+                        actionDescription = actionSummaryForVerifier,
+                        before = beforeSnapshot,
+                        after = updated,
+                    )
+                }
+            }.getOrNull()
+        } else {
+            null
+        }
         val latencyMs = elapsedMsSince(startNs)
         val resolvedMessage = actionMessage.ifBlank { if (ok) "ok" else failedDetail }
 
@@ -1359,10 +1388,18 @@ class OryonPhoneTools(private val context: Context) : ToolSet {
                 latencyMs = latencyMs,
             )
         } else {
+            val detailText = buildString {
+                if (verification != null) {
+                    append(verification.summary)
+                } else {
+                    append("${updated.nodes.size} visible element(s)")
+                }
+                append(" · $latencyMs ms")
+            }
             emitStep(
                 stepId = stepId,
                 title = verifiedTitle,
-                detail = "${updated.nodes.size} visible element(s) · ${latencyMs} ms",
+                detail = detailText,
                 state = AgentStepState.VERIFIED,
                 latencyMs = latencyMs,
             )
@@ -1376,6 +1413,12 @@ class OryonPhoneTools(private val context: Context) : ToolSet {
             put("message", resolvedMessage)
             put("package_name", updated.packageName)
             put("element_count", updated.nodes.size)
+            if (verification != null) {
+                put("ui_verified", verification.verified)
+                put("ui_state_changed", verification.stateChanged)
+                put("verification_summary", verification.summary)
+                put("verification_confidence", verification.confidence)
+            }
             put("updated_snapshot", UntrustedObservationSanitizer.wrap("screen:$snapshotPkg", updated.toCompactPromptText()))
         }
     }

@@ -69,9 +69,12 @@ import com.oryon.ai.agent.AgentExecutionListener
 import com.oryon.ai.agent.AgentStepState
 import com.oryon.ai.agent.AgentStepUpdate
 import com.oryon.ai.agent.CompiledWorkflow
+import com.oryon.ai.agent.DecisionOption
+import com.oryon.ai.agent.DecisionQuestion
 import com.oryon.ai.agent.DecisionRouteResult
 import com.oryon.ai.agent.LanguageMirrorDetector
 import com.oryon.ai.agent.OryonAccessibilityService
+import com.oryon.ai.agent.OryonDecisionEngine
 import com.oryon.ai.agent.OryonPhoneTools
 import com.oryon.ai.agent.PendingPhoneAction
 import com.oryon.ai.agent.PromptReActAgent
@@ -93,6 +96,7 @@ import com.oryon.ai.memory.SwappableEmbeddingProvider
 import com.oryon.ai.runtime.OryonRuntimeController
 import com.oryon.ai.runtime.PredictivePrefillController
 import com.oryon.ai.runtime.SiliconThermalTier
+import com.oryon.ai.runtime.ThinkingPolicyMode
 import com.oryon.ai.runtime.TriSiliconSnapshot
 import com.oryon.ai.runtime.TriSiliconTelemetry
 import com.oryon.ai.server.LocalEdgeServer
@@ -145,6 +149,7 @@ import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
+import kotlin.math.roundToInt
 
 private enum class ActiveRuntime {
     NONE,
@@ -283,6 +288,7 @@ fun OryonApp(
     var maxOutputTokens by remember { mutableIntStateOf(1024) }
     var systemPrompt by remember { mutableStateOf("") }
     var thinkingEnabled by remember { mutableStateOf(false) }
+    var thinkingPolicyMode by remember { mutableStateOf(ThinkingPolicyMode.AUTO) }
     var speculativeDecoding by remember { mutableStateOf(false) }
     var oryonMode by remember { mutableStateOf(OryonMode.CHAT) }
     val toolsEnabled = oryonMode == OryonMode.AGENT
@@ -379,6 +385,7 @@ fun OryonApp(
     fun currentInferenceConfig(
         turnLanguageDirective: String = "",
         forceToolsEnabled: Boolean? = null,
+        forceThinkingEnabled: Boolean? = null,
     ): LiteRtInferenceConfig {
         val thermalBudget = thermalConductor.currentBudget()
         val cappedTokens = if (thermalBudget.allowHeavyLlmTurn) {
@@ -386,6 +393,7 @@ fun OryonApp(
         } else {
             maxOutputTokens
         }
+        val effectiveThinking = (forceThinkingEnabled ?: thinkingEnabled) && thermalBudget.allowThinkingMode
         return LiteRtInferenceConfig(
             temperature = temperature.toDouble(),
             topK = topK,
@@ -393,8 +401,8 @@ fun OryonApp(
             maxOutputTokens = cappedTokens,
             systemPrompt = systemPrompt,
             turnLanguageDirective = turnLanguageDirective,
-            thinkingEnabled = thinkingEnabled && thermalBudget.allowThinkingMode,
-            thinkingBudgetTokens = if (thinkingEnabled && thermalBudget.allowThinkingMode) 512 else 0,
+            thinkingEnabled = effectiveThinking,
+            thinkingBudgetTokens = if (effectiveThinking) 512 else 0,
             speculativeDecoding = speculativeDecoding,
             toolsEnabled = forceToolsEnabled ?: toolsEnabled,
         )
@@ -2099,6 +2107,37 @@ fun OryonApp(
                     return@launch
                 }
 
+                if (spec.toolName == "local_decide") {
+                    val decideResult = executeLocalDecisionCommand(
+                        spec = spec,
+                        language = route.language,
+                        decisionEngine = controller.decisionEngine,
+                    )
+                    if (generationEpoch.get() != myGenEpoch || !isActive) return@launch
+                    val doneSteps = composeDirectSteps(
+                        RuntimeStep(
+                            title = decideResult.stepTitle,
+                            detail = "Decision Engine · ${decideResult.latencyMs} ms · 0 tokens",
+                            status = StepStatus.COMPLETED,
+                        ),
+                    )
+                    withContext(Dispatchers.Main) {
+                        if (generationEpoch.get() != myGenEpoch) return@withContext
+                        if (replyIdx in messages.indices) {
+                            messages[replyIdx] = messages[replyIdx].copy(
+                                text = decideResult.replyText,
+                                stats = "Decision Engine · ${decideResult.latencyMs} ms · 0 tok",
+                                modelName = if (modelReady) loadedModelFileName else "Oryon Decision Engine",
+                                acceleratorName = "${decideResult.backendBadge} · 0 tok",
+                                steps = doneSteps,
+                            )
+                            runCatching { listState.animateScrollToItem(replyIdx) }
+                        }
+                        upsertActiveSession()
+                    }
+                    return@launch
+                }
+
                 val resultJson = if (spec.toolName in setOf("read_active_screen", "capture_annotated_screen") &&
                     OryonAccessibilityService.isServiceEnabled(context) &&
                     !OryonAccessibilityService.hasActiveNonSelfTargetWindow()
@@ -2609,10 +2648,7 @@ fun OryonApp(
         val ggufForTurn = isGgufModel
         val nativeToolCapable = liteRtCaps.supportsFunctionCalling
         val rustMaxCtx = lastLoadedSpec?.maxCtx ?: if (ggufForTurn) 2048 else 256
-        val inferCfg = currentInferenceConfig(
-            turnLanguageDirective = turnLanguageDirective,
-            forceToolsEnabled = forceToolsEnabled,
-        )
+        val toolsEnabledForTurn = forceToolsEnabled ?: toolsEnabled
         val myGenEpoch = generationEpoch.incrementAndGet()
         val modelNameForTurn = loadedModelFileName
         val acceleratorNameForTurn = currentAcceleratorDisplayName()
@@ -2622,7 +2658,7 @@ fun OryonApp(
             ActiveRuntime.NONE -> "Local runtime"
         }
 
-        val isReActAgentTurn = inferCfg.toolsEnabled && baseReplyText.isEmpty() && when (runtimeForTurn) {
+        val isReActAgentTurn = toolsEnabledForTurn && baseReplyText.isEmpty() && when (runtimeForTurn) {
             ActiveRuntime.LITERT_NPU -> !nativeToolCapable
             ActiveRuntime.RUST_JNI -> ggufForTurn || rustMaxCtx >= 512
             ActiveRuntime.NONE -> false
@@ -2649,6 +2685,35 @@ fun OryonApp(
             val liveChanges = messages.getOrNull(replyIdx)?.verifiedChanges.orEmpty().toMutableList()
             val liveVerifiedSpecs = mutableListOf<ToolDispatchSpec>()
             var turnToolSummary: String? = null
+
+            val thermalForTurn = thermalConductor.currentBudget()
+            val thinkingDecision = if (runtimeForTurn == ActiveRuntime.LITERT_NPU && liteRtCaps.supportsThinking) {
+                runCatching {
+                    controller.thinkingEscalator.decide(
+                        prompt = modelPrompt,
+                        thermalBudget = thermalForTurn,
+                        policy = thinkingPolicyMode,
+                    )
+                }.getOrNull()
+            } else {
+                null
+            }
+            val inferCfg = currentInferenceConfig(
+                turnLanguageDirective = turnLanguageDirective,
+                forceToolsEnabled = toolsEnabledForTurn,
+                forceThinkingEnabled = thinkingDecision?.enableThinking,
+            )
+            if (thinkingDecision != null && thinkingDecision.enableThinking && thinkingPolicyMode == ThinkingPolicyMode.AUTO) {
+                synchronized(agentLock) {
+                    liveAgentSteps.add(
+                        RuntimeStep(
+                            title = "Adaptive Thinking · ${thinkingDecision.rationale}",
+                            detail = "${thinkingDecision.latencyMs} ms · Budget 512 tok",
+                            status = StepStatus.COMPLETED,
+                        ),
+                    )
+                }
+            }
 
             fun composeExecutionSteps(tailStep: RuntimeStep?): List<RuntimeStep> {
                 val engineStep = RuntimeStep(
@@ -4641,8 +4706,13 @@ fun OryonApp(
                             },
                             thinkingEnabled = thinkingEnabled,
                             supportsThinking = activeRuntime == ActiveRuntime.LITERT_NPU && liteRtCaps.supportsThinking,
-                            onThinkingChange = {
-                                thinkingEnabled = it
+                            onThinkingChange = { enabled ->
+                                thinkingEnabled = enabled
+                                thinkingPolicyMode = if (enabled) {
+                                    ThinkingPolicyMode.ALWAYS_ON
+                                } else {
+                                    ThinkingPolicyMode.ALWAYS_OFF
+                                }
                                 syncLiteRtConfig()
                             },
                             speculativeDecoding = speculativeDecoding,
@@ -5163,6 +5233,130 @@ private suspend fun executeSecondBrainDirectCommand(
         msg to true
     }
     else -> "Unsupported memory operation" to false
+}
+
+private data class LocalDecisionExecution(
+    val replyText: String,
+    val stepTitle: String,
+    val backendBadge: String,
+    val latencyMs: Long,
+)
+
+private suspend fun executeLocalDecisionCommand(
+    spec: ToolDispatchSpec,
+    language: UserLanguage,
+    decisionEngine: OryonDecisionEngine,
+): LocalDecisionExecution {
+    val mode = spec.args["mode"].orEmpty().ifBlank { "yesno" }
+    val prompt = spec.args["prompt"].orEmpty().trim()
+    val rawOptions = spec.args["options"].orEmpty()
+
+    return when (mode) {
+        "choice" -> {
+            val optionLabels = rawOptions.split(',').map { it.trim() }.filter { it.isNotEmpty() }
+            val decisionOptions = optionLabels.mapIndexed { idx, label ->
+                DecisionOption(key = "opt_$idx", label = label, anchors = listOf(label))
+            }
+            val ans = decisionEngine.decideChoice(
+                contextText = prompt,
+                question = DecisionQuestion.MultiChoice(
+                    id = "slash_choice",
+                    prompt = prompt,
+                    options = decisionOptions,
+                    minConfidence = 0f,
+                ),
+            )
+            val ranked = decisionOptions
+                .map { opt -> opt.label to ((ans.probabilities[opt.key] ?: 0f) * 100f).roundToInt() }
+                .sortedByDescending { it.second }
+            val winnerLabel = ranked.firstOrNull()?.first ?: optionLabels.firstOrNull().orEmpty()
+            val breakdown = ranked.joinToString("\n") { (label, pct) -> "- **$label**: $pct%" }
+            val header = LanguageMirrorDetector.formatHardwareConfirmation(
+                language = language,
+                englishText = "Decision for \"$prompt\": **$winnerLabel** (${ans.latencyMs} ms)",
+                hinglishText = "\"$prompt\" ka faisla: **$winnerLabel** (${ans.latencyMs} ms)",
+                hindiText = "\"$prompt\" के लिए निर्णय: **$winnerLabel** (${ans.latencyMs} ms)",
+            )
+            LocalDecisionExecution(
+                replyText = "$header\n\n$breakdown",
+                stepTitle = "Verified · Choice (${winnerLabel.take(24)})",
+                backendBadge = ans.backend.name,
+                latencyMs = ans.latencyMs,
+            )
+        }
+        "score" -> {
+            val ans = decisionEngine.decideScore(
+                contextText = prompt,
+                question = DecisionQuestion.NumericScore(
+                    id = "slash_score",
+                    prompt = prompt,
+                    lowAnchors = listOf(
+                        "poor bad weak broken low risk failure slow buggy unsafe unusable",
+                        "bekar kharab kamzor fail",
+                    ),
+                    highAnchors = listOf(
+                        "excellent great strong clean fast reliable safe verified production ready",
+                        "bahut badhiya strong safe perfect",
+                    ),
+                    minScore = 0f,
+                    maxScore = 10f,
+                ),
+            )
+            val formattedScore = String.format(Locale.US, "%.1f", ans.score)
+            val reply = LanguageMirrorDetector.formatHardwareConfirmation(
+                language = language,
+                englishText = "Score for \"$prompt\": **$formattedScore / 10** (${ans.latencyMs} ms)",
+                hinglishText = "\"$prompt\" ka score: **$formattedScore / 10** (${ans.latencyMs} ms)",
+                hindiText = "\"$prompt\" का स्कोर: **$formattedScore / 10** (${ans.latencyMs} ms)",
+            )
+            LocalDecisionExecution(
+                replyText = reply,
+                stepTitle = "Verified · Score ($formattedScore/10)",
+                backendBadge = ans.backend.name,
+                latencyMs = ans.latencyMs,
+            )
+        }
+        else -> {
+            val ans = decisionEngine.decideYesNo(
+                contextText = prompt,
+                question = DecisionQuestion.YesNo(
+                    id = "slash_yesno",
+                    prompt = prompt,
+                    positiveAnchors = listOf(
+                        "yes approve confirm safe recommend proceed beneficial launch deploy good ready enable",
+                        "haan bilkul sahi hai aage badho safe hai",
+                    ),
+                    negativeAnchors = listOf(
+                        "no cancel reject risky avoid delay dangerous stop wait error unsafe block",
+                        "nahi mat karo risky hai ruk jao",
+                    ),
+                    threshold = 0.50f,
+                ),
+            )
+            val pct = (ans.probability * 100f).roundToInt()
+            val reply = if (ans.value) {
+                LanguageMirrorDetector.formatHardwareConfirmation(
+                    language = language,
+                    englishText = "Decision for \"$prompt\": **YES** ($pct% · ${ans.latencyMs} ms)",
+                    hinglishText = "\"$prompt\" ka faisla: **HAAN (YES)** ($pct% · ${ans.latencyMs} ms)",
+                    hindiText = "\"$prompt\" का निर्णय: **हाँ (YES)** ($pct% · ${ans.latencyMs} ms)",
+                )
+            } else {
+                LanguageMirrorDetector.formatHardwareConfirmation(
+                    language = language,
+                    englishText = "Decision for \"$prompt\": **NO** ($pct% yes-score · ${ans.latencyMs} ms)",
+                    hinglishText = "\"$prompt\" ka faisla: **NAHI (NO)** ($pct% · ${ans.latencyMs} ms)",
+                    hindiText = "\"$prompt\" का निर्णय: **नहीं (NO)** ($pct% · ${ans.latencyMs} ms)",
+                )
+            }
+            LocalDecisionExecution(
+                replyText = reply,
+                stepTitle = "Verified · ${if (ans.value) "YES" else "NO"} ($pct%)",
+                backendBadge = ans.backend.name,
+                latencyMs = ans.latencyMs,
+            )
+        }
+    }
 }
 
 private tailrec fun findActivityFromContext(context: Context): Activity? = when (context) {

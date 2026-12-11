@@ -18,6 +18,7 @@ data class MemoryEntry(
     val sourceLabel: String = "",
     val timestampMs: Long,
     val embedding: List<Float>,
+    val tags: List<String> = emptyList(),
 ) {
     fun toJson(): JSONObject = JSONObject().apply {
         put("id", id)
@@ -31,6 +32,14 @@ data class MemoryEntry(
                 embedding.forEach { put(it.toDouble()) }
             },
         )
+        if (tags.isNotEmpty()) {
+            put(
+                "tags",
+                JSONArray().apply {
+                    tags.forEach { put(it) }
+                },
+            )
+        }
     }
 
     companion object {
@@ -49,6 +58,15 @@ data class MemoryEntry(
                     }
                 }
             }
+            val tagsArr = obj.optJSONArray("tags")
+            val tags = buildList {
+                if (tagsArr != null) {
+                    for (i in 0 until tagsArr.length()) {
+                        val tag = tagsArr.optString(i).trim()
+                        if (tag.isNotEmpty()) add(tag)
+                    }
+                }
+            }
             return MemoryEntry(
                 id = id,
                 text = text,
@@ -56,6 +74,7 @@ data class MemoryEntry(
                 sourceLabel = obj.optString("sourceLabel", ""),
                 timestampMs = obj.optLong("timestampMs", 0L).coerceAtLeast(0L),
                 embedding = embedding,
+                tags = tags,
             )
         }
     }
