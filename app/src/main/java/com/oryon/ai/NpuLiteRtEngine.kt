@@ -522,6 +522,8 @@ class NpuLiteRtEngine(private val context: Context) : AutoCloseable {
                     val sysText = resolveSystemPromptForConfig(activeCapabilities, cleanConfig)
                     val mediaTokens = estimateMediaTokens(imagePath, audioPath)
                     val toolsToggleChanged = cleanConfig.toolsEnabled != activeConversationConfig.toolsEnabled
+                    val systemPromptChanged = cleanConfig.systemPrompt.trim() !=
+                        activeConversationConfig.systemPrompt.trim()
                     val languageDirectiveChanged = cleanConfig.turnLanguageDirective.trim() !=
                         activeConversationConfig.turnLanguageDirective.trim()
                     val proactiveOverflow = cumulativeSessionTokens + estimateTokenCount(prompt) + mediaTokens + maxOut >
@@ -537,6 +539,7 @@ class NpuLiteRtEngine(private val context: Context) : AutoCloseable {
                         needsHistoryResync ||
                         forceHistoryResync ||
                         toolsToggleChanged ||
+                        systemPromptChanged ||
                         languageDirectiveChanged ||
                         proactiveOverflow ||
                         (!hasConversationTurns && recentHistory.isNotEmpty())

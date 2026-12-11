@@ -69,8 +69,15 @@ object SlashCommandRegistry {
         SlashCommandSpec(
             command = "/recall",
             aliases = listOf("/memory"),
-            usage = "/recall <query>",
-            description = "Search encrypted Second Brain memories (0 tok)",
+            usage = "/recall [@docs|@photos] <query>",
+            description = "Search Second Brain, Doc Packs (@docs), or Photos (@photos) (0 tok)",
+            riskLevel = ActionRiskLevel.SAFE_READ_ONLY,
+        ),
+        SlashCommandSpec(
+            command = "/docs",
+            aliases = emptyList(),
+            usage = "/docs [remove <title>]",
+            description = "List or remove PQC-encrypted offline Knowledge Packs (0 tok)",
             riskLevel = ActionRiskLevel.SAFE_READ_ONLY,
         ),
         SlashCommandSpec(
@@ -290,8 +297,18 @@ object SlashCommandRegistry {
                 )
             }
             "/recall", "/memory" -> {
-                val query = trimmed.drop(cmd.length).trim()
-                if (query.isEmpty()) return null
+                val rawQuery = trimmed.drop(cmd.length).trim()
+                if (rawQuery.isEmpty()) return null
+                val (scope, scopedQuery) = when {
+                    rawQuery.equals("@docs", ignoreCase = true) ||
+                        rawQuery.startsWith("@docs ", ignoreCase = true) ->
+                        "docs" to rawQuery.drop(5).trim()
+                    rawQuery.equals("@photos", ignoreCase = true) ||
+                        rawQuery.startsWith("@photos ", ignoreCase = true) ->
+                        "photos" to rawQuery.drop(7).trim()
+                    else -> "all" to rawQuery
+                }
+                if (scopedQuery.isEmpty()) return null
                 DecisionRouteResult(
                     intent = RouteIntent.DIRECT_TOOL,
                     riskLevel = ActionRiskLevel.SAFE_READ_ONLY,
@@ -299,9 +316,46 @@ object SlashCommandRegistry {
                     language = language,
                     tier = RouterTier.SLASH_COMMAND,
                     latencyMs = elapsedMs,
-                    directTool = ToolDispatchSpec("memory_recall", mapOf("query" to query)),
-                    rationale = "Encrypted Second Brain vector + temporal recall",
+                    directTool = ToolDispatchSpec(
+                        "memory_recall",
+                        mapOf("query" to scopedQuery, "scope" to scope),
+                    ),
+                    rationale = when (scope) {
+                        "docs" -> "PQC Knowledge Pack search (@docs)"
+                        "photos" -> "Encrypted Photo & Visual Note search (@photos)"
+                        else -> "Encrypted Second Brain vector + temporal recall"
+                    },
                 )
+            }
+            "/docs" -> {
+                val argRaw = trimmed.drop(cmd.length).trim()
+                when {
+                    argRaw.isEmpty() -> DecisionRouteResult(
+                        intent = RouteIntent.DIRECT_TOOL,
+                        riskLevel = ActionRiskLevel.SAFE_READ_ONLY,
+                        confidence = 1.0f,
+                        language = language,
+                        tier = RouterTier.SLASH_COMMAND,
+                        latencyMs = elapsedMs,
+                        directTool = ToolDispatchSpec("doc_packs_list"),
+                        rationale = "List encrypted offline Knowledge Packs",
+                    )
+                    argRaw.startsWith("remove ", ignoreCase = true) -> {
+                        val targetTitle = argRaw.drop(7).trim()
+                        if (targetTitle.isEmpty()) return null
+                        DecisionRouteResult(
+                            intent = RouteIntent.DIRECT_TOOL,
+                            riskLevel = ActionRiskLevel.SAFE_READ_ONLY,
+                            confidence = 1.0f,
+                            language = language,
+                            tier = RouterTier.SLASH_COMMAND,
+                            latencyMs = elapsedMs,
+                            directTool = ToolDispatchSpec("doc_packs_remove", mapOf("query" to targetTitle)),
+                            rationale = "Remove encrypted Knowledge Pack",
+                        )
+                    }
+                    else -> null
+                }
             }
             "/forget" -> {
                 val query = trimmed.drop(cmd.length).trim()

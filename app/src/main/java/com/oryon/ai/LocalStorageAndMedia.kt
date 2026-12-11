@@ -118,6 +118,28 @@ internal fun readTextAttachment(context: Context, uri: Uri): OryonAttachment {
     )
 }
 
+internal fun readDocumentPackBytes(
+    context: Context,
+    uri: Uri,
+    maxBytes: Int = 8 * 1024 * 1024,
+): Pair<String, ByteArray> {
+    val meta = querySelectedModelMeta(context, uri)
+    val bytes = context.contentResolver.openInputStream(uri)?.use { input ->
+        val out = java.io.ByteArrayOutputStream()
+        val buf = ByteArray(8192)
+        var total = 0
+        while (total < maxBytes) {
+            val read = input.read(buf, 0, minOf(buf.size, maxBytes - total))
+            if (read <= 0) break
+            out.write(buf, 0, read)
+            total += read
+        }
+        out.toByteArray()
+    } ?: error("Cannot open selected document")
+    if (bytes.isEmpty()) error("Selected document is empty")
+    return meta.displayName to bytes
+}
+
 internal fun prepareImageAttachmentFromUri(
     context: Context,
     uri: Uri,

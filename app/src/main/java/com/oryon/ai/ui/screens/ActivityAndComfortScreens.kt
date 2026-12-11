@@ -640,6 +640,7 @@ fun ComfortAndAccessScreen(
     comfortState: OryonComfortState,
     accessibilityEnabled: Boolean,
     memoryCount: Int,
+    docPackCount: Int = 0,
     notificationIndexingEnabled: Boolean,
     notificationListenerGranted: Boolean,
     activeEmbedderLabel: String = "Deterministic 256d (Default)",
@@ -648,6 +649,7 @@ fun ComfortAndAccessScreen(
     onSelectExternalEmbedder: () -> Unit = {},
     onResetEmbedderToDefault: () -> Unit = {},
     onReindexMemories: () -> Unit = {},
+    onImportDocPack: () -> Unit = {},
     edgeServerRunning: Boolean,
     edgeServerPort: Int,
     edgeAllowLan: Boolean,
@@ -1054,6 +1056,41 @@ fun ComfortAndAccessScreen(
                             color = if (canReindex) accentColor else OryonColors.Muted,
                             fontSize = 12.5.sp,
                             fontWeight = FontWeight.Medium,
+                        )
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(40.dp)
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(OryonColors.Card)
+                                .border(
+                                    BorderStroke(1.dp, accentColor.copy(alpha = 0.45f)),
+                                    RoundedCornerShape(14.dp),
+                                )
+                                .clickable(onClick = onImportDocPack),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = "Import Doc Pack (PDF / MD / TXT)",
+                                color = accentColor,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Medium,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        Text(
+                            text = "$docPackCount packs",
+                            color = OryonColors.Muted,
+                            fontSize = 11.sp,
+                            fontFamily = FontFamily.Monospace,
                         )
                     }
                 }

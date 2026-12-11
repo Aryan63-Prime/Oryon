@@ -191,6 +191,11 @@ object SecondBrainRuntime {
 class OryonNotificationMemoryService : NotificationListenerService() {
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val notificationClassifier: SmartNotificationClassifier by lazy {
+        SmartNotificationClassifier(
+            OryonDecisionEngine(SecondBrainRuntime.getEmbedder(applicationContext)),
+        )
+    }
 
     override fun onNotificationPosted(sbn: StatusBarNotification?) {
         if (sbn == null) return
@@ -225,12 +230,9 @@ class OryonNotificationMemoryService : NotificationListenerService() {
 
         val sourceLabel = resolveAppLabel(appCtx, pkg)
         val repo = SecondBrainRuntime.getRepository(appCtx)
-        val classifier = SmartNotificationClassifier(
-            OryonDecisionEngine(SecondBrainRuntime.getEmbedder(appCtx)),
-        )
         val postedAt = sbn.postTime.takeIf { it > 0L } ?: System.currentTimeMillis()
         serviceScope.launch {
-            val classification = classifier.classify(combined, pkg)
+            val classification = notificationClassifier.classify(combined, pkg)
             if (!classification.shouldIndex) return@launch
             repo.remember(
                 text = combined,

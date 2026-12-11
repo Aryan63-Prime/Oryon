@@ -87,12 +87,16 @@ import com.oryon.ai.agent.UntrustedObservationSanitizer
 import com.oryon.ai.agent.UserLanguage
 import com.oryon.ai.agent.VerifiedChangeRecord
 import com.oryon.ai.agent.WorkflowExecutor
+import com.oryon.ai.memory.DocumentImportOutcome
+import com.oryon.ai.memory.DocumentPackRepository
 import com.oryon.ai.memory.ExternalEmbedderConfig
 import com.oryon.ai.memory.MemorySource
 import com.oryon.ai.memory.RememberOutcome
 import com.oryon.ai.memory.SecondBrainRepository
 import com.oryon.ai.memory.SecondBrainRuntime
 import com.oryon.ai.memory.SwappableEmbeddingProvider
+import com.oryon.ai.runtime.ContextWindowPlan
+import com.oryon.ai.runtime.InfiniteContextManager
 import com.oryon.ai.runtime.OryonRuntimeController
 import com.oryon.ai.runtime.PredictivePrefillController
 import com.oryon.ai.runtime.SiliconThermalTier
@@ -337,6 +341,9 @@ fun OryonApp(
     var pendingMacroSource by remember { mutableStateOf<Pair<String, List<ToolDispatchSpec>>?>(null) }
     var savedWorkflows by remember { mutableStateOf<List<CompiledWorkflow>>(emptyList()) }
     var memoryCount by remember { mutableIntStateOf(0) }
+    var docPackCount by remember { mutableIntStateOf(0) }
+    var activeRollingSummary by remember { mutableStateOf("") }
+    var activeSummarizedCount by remember { mutableIntStateOf(0) }
     var activeEmbedderLabel by remember { mutableStateOf(secondBrainEmbedder.activeLabel) }
     var hasExternalEmbedder by remember { mutableStateOf(secondBrainEmbedder.isExternalActive) }
     var isReindexingMemories by remember { mutableStateOf(false) }
@@ -382,10 +389,37 @@ fun OryonApp(
         }
     }
 
+    fun activeModelMaxContextTokens(): Int = when (activeRuntime) {
+        ActiveRuntime.LITERT_NPU -> liteRtCaps.maxContextTokens.coerceAtLeast(256)
+        ActiveRuntime.RUST_JNI -> (lastLoadedSpec?.maxCtx ?: if (isGgufModel) 2048 else 256).coerceAtLeast(256)
+        ActiveRuntime.NONE -> 2048
+    }
+
+    fun planContextForTurn(sourceMessages: List<ChatMessage>): Pair<ContextWindowPlan, RuntimeStep?> {
+        val plan = InfiniteContextManager.planWindow(
+            messages = sourceMessages,
+            existingSummary = activeRollingSummary,
+            previouslySummarizedCount = activeSummarizedCount,
+            maxContextTokens = activeModelMaxContextTokens(),
+        )
+        if (plan.wasCompressed) {
+            activeRollingSummary = plan.rollingSummary
+            activeSummarizedCount = plan.summarizedMessageCount
+            return plan to RuntimeStep(
+                id = "infinite-ctx-${plan.summarizedMessageCount}",
+                title = "Infinite Context · Compressed ${plan.summarizedMessageCount} earlier turns",
+                detail = "${plan.estimatedTokens}/${plan.maxContextTokens} tok",
+                status = StepStatus.COMPLETED,
+            )
+        }
+        return plan to null
+    }
+
     fun currentInferenceConfig(
         turnLanguageDirective: String = "",
         forceToolsEnabled: Boolean? = null,
         forceThinkingEnabled: Boolean? = null,
+        extraSystemSummary: String = "",
     ): LiteRtInferenceConfig {
         val thermalBudget = thermalConductor.currentBudget()
         val cappedTokens = if (thermalBudget.allowHeavyLlmTurn) {
@@ -394,12 +428,13 @@ fun OryonApp(
             maxOutputTokens
         }
         val effectiveThinking = (forceThinkingEnabled ?: thinkingEnabled) && thermalBudget.allowThinkingMode
+        val mergedSystemPrompt = mergeSystemPromptWithSummary(systemPrompt, extraSystemSummary)
         return LiteRtInferenceConfig(
             temperature = temperature.toDouble(),
             topK = topK,
             topP = topP.toDouble(),
             maxOutputTokens = cappedTokens,
-            systemPrompt = systemPrompt,
+            systemPrompt = mergedSystemPrompt,
             turnLanguageDirective = turnLanguageDirective,
             thinkingEnabled = effectiveThinking,
             thinkingBudgetTokens = if (effectiveThinking) 512 else 0,
@@ -421,10 +456,14 @@ fun OryonApp(
             },
             prewarmSession = { detectedLang ->
                 val directive = LanguageMirrorDetector.systemPromptDirective(detectedLang)
-                val historyTurns = buildRecentHistoryTurns(messages, upToExclusive = messages.size)
+                val (plan, _) = planContextForTurn(messages.toList())
+                val historyTurns = buildRecentHistoryTurns(plan.recentMessages, upToExclusive = plan.recentMessages.size)
                 npuEngine.prewarmConversation(
                     recentHistory = historyTurns,
-                    inferenceConfig = currentInferenceConfig(turnLanguageDirective = directive),
+                    inferenceConfig = currentInferenceConfig(
+                        turnLanguageDirective = directive,
+                        extraSystemSummary = plan.rollingSummary,
+                    ),
                 )
             },
         )
@@ -575,6 +614,8 @@ fun OryonApp(
             acceleratorName = sessionAccel,
             messages = msgSnapshot,
             status = status,
+            rollingSummary = activeRollingSummary,
+            summarizedMessageCount = activeSummarizedCount,
         )
         sessions.removeAll { it.id == activeSessionId }
         sessions.add(0, updated)
@@ -1248,6 +1289,7 @@ fun OryonApp(
         }
         savedWorkflows = warm.workflows
         memoryCount = warm.memoryCount
+        docPackCount = warm.docPackCount
         edgeBearerToken = warm.bearerToken
         activeEmbedderLabel = warm.activeEmbedderLabel
         hasExternalEmbedder = warm.hasExternalEmbedder
@@ -1657,6 +1699,43 @@ fun OryonApp(
                         Toast.makeText(context, err.message ?: "Could not read document", Toast.LENGTH_SHORT).show()
                     }
                 }
+        }
+    }
+
+    // Android SAF picker for importing offline PQC Knowledge Packs (PDF / MD / TXT)
+    val docPackPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument(),
+    ) { uri: Uri? ->
+        if (uri == null || isGenerating || isLoadingModel) return@rememberLauncherForActivityResult
+        scope.launch(Dispatchers.IO) {
+            runCatching {
+                val (fileName, bytes) = readDocumentPackBytes(context, uri)
+                val title = fileName.substringBeforeLast('.').ifBlank { fileName }
+                controller.documentPacks.importDocument(
+                    title = title,
+                    fileName = fileName,
+                    bytes = bytes,
+                )
+            }.onSuccess { outcome ->
+                val updatedPackCount = controller.documentPacks.count()
+                withContext(Dispatchers.Main) {
+                    docPackCount = updatedPackCount
+                    val toastMsg = when (outcome) {
+                        is DocumentImportOutcome.Imported -> buildString {
+                            append("Imported \"${outcome.pack.title}\" (${outcome.pack.chunkCount} chunks)")
+                            if (outcome.skippedSensitiveChunks > 0) {
+                                append(" · ${outcome.skippedSensitiveChunks} sensitive skipped")
+                            }
+                        }
+                        is DocumentImportOutcome.Rejected -> outcome.reason
+                    }
+                    Toast.makeText(context, toastMsg, Toast.LENGTH_LONG).show()
+                }
+            }.onFailure { err ->
+                withContext(Dispatchers.Main) {
+                    Toast.makeText(context, err.message ?: "Failed importing document pack", Toast.LENGTH_SHORT).show()
+                }
+            }
         }
     }
 
@@ -2074,30 +2153,39 @@ fun OryonApp(
                     }
                 }
 
-                if (spec.toolName in setOf("memory_remember", "memory_recall", "memory_forget")) {
+                if (spec.toolName in setOf("memory_remember", "memory_recall", "memory_forget", "doc_packs_list", "doc_packs_remove")) {
                     val memResult = executeSecondBrainDirectCommand(
                         spec = spec,
                         language = route.language,
                         repository = secondBrainRepository,
+                        documentPacks = controller.documentPacks,
                     )
                     val updatedMemCount = secondBrainRepository.count()
+                    val updatedPackCount = controller.documentPacks.count()
                     if (generationEpoch.get() != myGenEpoch || !isActive) return@launch
+                    val isDocOp = spec.toolName in setOf("doc_packs_list", "doc_packs_remove") ||
+                        spec.args["scope"] == "docs"
                     val doneSteps = composeDirectSteps(
                         RuntimeStep(
-                            title = if (memResult.second) "Verified · Second Brain" else "Privacy / Memory notice",
-                            detail = "Encrypted AES-256-GCM · 0 LLM tokens",
+                            title = when {
+                                !memResult.second -> "Privacy / Memory notice"
+                                isDocOp -> "Verified · Knowledge Packs"
+                                else -> "Verified · Second Brain"
+                            },
+                            detail = "ML-KEM-768 PQC · 0 LLM tokens",
                             status = if (memResult.second) StepStatus.COMPLETED else StepStatus.WAITING,
                         ),
                     )
                     withContext(Dispatchers.Main) {
                         if (generationEpoch.get() != myGenEpoch) return@withContext
                         memoryCount = updatedMemCount
+                        docPackCount = updatedPackCount
                         if (replyIdx in messages.indices) {
                             messages[replyIdx] = messages[replyIdx].copy(
                                 text = memResult.first,
                                 stats = "Router · ${route.latencyMs} ms · 0 tok",
                                 modelName = if (modelReady) loadedModelFileName else "Oryon Second Brain",
-                                acceleratorName = "AES-256-GCM · 0 tok",
+                                acceleratorName = "ML-KEM-768 · 0 tok",
                                 steps = doneSteps,
                             )
                             runCatching { listState.animateScrollToItem(replyIdx) }
@@ -2254,13 +2342,19 @@ fun OryonApp(
                     val somPath = resObj?.optString("image_path", "")?.trim().orEmpty()
                     val somFile = somPath.takeIf { it.isNotEmpty() }?.let(::File)
                     val visionSupported = modelReady && activeRuntime == ActiveRuntime.LITERT_NPU && liteRtCaps.supportsVision
+                    val redactedCount = resObj?.optInt("redacted_count", 0) ?: 0
                     val questionPrompt = spec.args["prompt"]?.trim().orEmpty()
                     if (somFile != null && somFile.exists() && somFile.length() > 0L) {
+                        val safePhotoSummary = if (redactedCount == 0) {
+                            stripObservationEnvelope(resObj?.optString("screen_snapshot", "").orEmpty())
+                        } else {
+                            ""
+                        }
                         val somAttachment = OryonAttachment(
                             kind = AttachmentKind.IMAGE,
                             fileName = somFile.name,
                             sizeLabel = formatBytesCompact(somFile.length()),
-                            content = resObj?.optString("screen_snapshot", "").orEmpty(),
+                            content = safePhotoSummary,
                             localFilePath = somFile.absolutePath,
                         )
                         if (questionPrompt.isNotBlank() && visionSupported && onHandoffToVision != null) {
@@ -2642,6 +2736,7 @@ fun OryonApp(
         extraInitialSteps: List<RuntimeStep> = emptyList(),
         forceToolsEnabled: Boolean? = null,
         goalPromptForTrace: String? = null,
+        rollingSummaryForTurn: String = activeRollingSummary,
     ) {
         val runtimeForTurn = activeRuntime
         val rustHandleForTurn = engineHandle
@@ -2702,6 +2797,7 @@ fun OryonApp(
                 turnLanguageDirective = turnLanguageDirective,
                 forceToolsEnabled = toolsEnabledForTurn,
                 forceThinkingEnabled = thinkingDecision?.enableThinking,
+                extraSystemSummary = rollingSummaryForTurn,
             )
             if (thinkingDecision != null && thinkingDecision.enableThinking && thinkingPolicyMode == ThinkingPolicyMode.AUTO) {
                 synchronized(agentLock) {
@@ -3026,6 +3122,10 @@ fun OryonApp(
                             }
                         }
 
+                        if (turnRes.cancelled) {
+                            runCatching { npuEngine.markNeedsHistoryResync() }
+                        }
+
                         if (turnRes.contextCompacted && !turnRes.recoveryNote.isNullOrBlank()) {
                             synchronized(agentLock) {
                                 liveAgentSteps.add(
@@ -3073,7 +3173,11 @@ fun OryonApp(
                             )
                             val finalChanges = synchronized(agentLock) { liveChanges.toList() }
                             val finalVerifiedSpecs = synchronized(agentLock) { liveVerifiedSpecs.toList() }
-                            if (turnRes.contextCompacted && !turnRes.recoveryNote.isNullOrBlank()) {
+                            if (turnRes.cancelled) {
+                            runCatching { npuEngine.markNeedsHistoryResync() }
+                        }
+
+                        if (turnRes.contextCompacted && !turnRes.recoveryNote.isNullOrBlank()) {
                                 statusText = "$loadedModelTitle · ${turnRes.recoveryNote}"
                             }
                             if (metrics.decodeTokPerSec > 0.0) {
@@ -3459,7 +3563,11 @@ fun OryonApp(
         if (oryonMode != OryonMode.AGENT) {
             oryonMode = OryonMode.AGENT
         }
-        val recentHistory = buildRecentHistoryTurns(messages, upToExclusive = messages.size)
+        val (ctxPlan, compressionStep) = planContextForTurn(messages.toList())
+        val recentHistory = buildRecentHistoryTurns(
+            ctxPlan.recentMessages,
+            upToExclusive = ctxPlan.recentMessages.size,
+        )
         val engineChipName = when (activeRuntime) {
             ActiveRuntime.LITERT_NPU -> npuEngine.currentBackendMode.chipTitle
             ActiveRuntime.RUST_JNI -> if (selectedBackend == 2) "Adreno 830 Vulkan" else "Oryon ARM64 CPU"
@@ -3515,8 +3623,10 @@ fun OryonApp(
             recentHistory = recentHistory,
             turnLanguageDirective = LanguageMirrorDetector.systemPromptDirective(lang),
             initialRouterStep = healStep,
+            extraInitialSteps = listOfNotNull(compressionStep),
             forceToolsEnabled = true,
             goalPromptForTrace = goal,
+            rollingSummaryForTurn = ctxPlan.rollingSummary,
         )
     }
 
@@ -3543,7 +3653,11 @@ fun OryonApp(
         val baseThought = pausedMsg.thoughtText.orEmpty()
 
         val historyLimit = if (priorUserIdx >= 0) priorUserIdx else pausedIdx
-        val historyTurns = buildRecentHistoryTurns(messages, upToExclusive = historyLimit).toMutableList()
+        val (ctxPlan, compressionStep) = planContextForTurn(messages.subList(0, historyLimit.coerceIn(0, messages.size)))
+        val historyTurns = buildRecentHistoryTurns(
+            ctxPlan.recentMessages,
+            upToExclusive = ctxPlan.recentMessages.size,
+        ).toMutableList()
         val continuationPrompt = if (baseText.isNotEmpty()) {
             historyTurns.add(
                 LiteRtHistoryTurn(
@@ -3594,6 +3708,8 @@ fun OryonApp(
             attached = null,
             recentHistory = historyTurns,
             turnLanguageDirective = continuationLang,
+            extraInitialSteps = listOfNotNull(compressionStep),
+            rollingSummaryForTurn = ctxPlan.rollingSummary,
         )
     }
 
@@ -3732,7 +3848,15 @@ fun OryonApp(
                 return@launch
             }
 
-            val recentHistory = buildRecentHistoryTurns(messages, upToExclusive = messages.size)
+            val (ctxPlan, compressionStep) = if (!isZeroTokenRoute) {
+                planContextForTurn(messages.toList())
+            } else {
+                ContextWindowPlan("", messages.toList(), 0, 2048, 0f, false, 0) to null
+            }
+            val recentHistory = buildRecentHistoryTurns(
+                ctxPlan.recentMessages,
+                upToExclusive = ctxPlan.recentMessages.size,
+            )
             val engineChipName = when (activeRuntime) {
                 ActiveRuntime.LITERT_NPU -> npuEngine.currentBackendMode.chipTitle
                 ActiveRuntime.RUST_JNI -> if (selectedBackend == 2) "Adreno 830 Vulkan" else "Oryon ARM64 CPU"
@@ -3777,12 +3901,23 @@ fun OryonApp(
             } else {
                 null
             }
-            val ragContext = if (!isZeroTokenRoute && !fromProcessText && SecondBrainRuntime.isRagRecallEnabled(context)) {
+            val ragEnabled = !isZeroTokenRoute && !fromProcessText && SecondBrainRuntime.isRagRecallEnabled(context)
+            val ragContext = if (ragEnabled) {
                 withContext(Dispatchers.IO) {
                     secondBrainRepository.buildSafeRagContext(
                         query = displayPrompt,
                         topK = 3,
                         minScore = SecondBrainRepository.DEFAULT_MIN_SCORE,
+                    )
+                }
+            } else {
+                null
+            }
+            val docsRagContext = if (ragEnabled && docPackCount > 0) {
+                withContext(Dispatchers.IO) {
+                    controller.documentPacks.buildSafeDocsRagContext(
+                        query = displayPrompt,
+                        topK = 3,
                     )
                 }
             } else {
@@ -3798,12 +3933,23 @@ fun OryonApp(
             } else {
                 null
             }
-            val effectiveModelPrompt = if (ragContext != null) {
-                "$ragContext\n\nUser request:\n$modelPrompt"
+            val docsRecallStep = if (docsRagContext != null) {
+                RuntimeStep(
+                    id = "doc-pack-rag",
+                    title = "Knowledge Packs · Encrypted Recall",
+                    detail = "Injected isolated PQC document context",
+                    status = StepStatus.COMPLETED,
+                )
+            } else {
+                null
+            }
+            val combinedRagPrefix = listOfNotNull(ragContext, docsRagContext).joinToString("\n\n")
+            val effectiveModelPrompt = if (combinedRagPrefix.isNotEmpty()) {
+                "$combinedRagPrefix\n\nUser request:\n$modelPrompt"
             } else {
                 modelPrompt
             }
-            val extraInitialSteps = listOfNotNull(thermalNoticeStep, memoryRecallStep)
+            val extraInitialSteps = listOfNotNull(thermalNoticeStep, compressionStep, memoryRecallStep, docsRecallStep)
             val initialSteps = when {
                 isCompiledMacro -> buildList {
                     if (routerStep != null) add(routerStep)
@@ -3895,6 +4041,7 @@ fun OryonApp(
                         initialRouterStep = routerStep,
                         extraInitialSteps = extraInitialSteps,
                         goalPromptForTrace = displayPrompt.takeIf { attached == null && !fromProcessText },
+                        rollingSummaryForTurn = ctxPlan.rollingSummary,
                     )
                 }
             }
@@ -3906,6 +4053,8 @@ fun OryonApp(
         predictivePrefillController.invalidateWarmState()
         activeSessionId = UUID.randomUUID().toString()
         messages.clear()
+        activeRollingSummary = ""
+        activeSummarizedCount = 0
         inputText = ""
         processTextSnippet = null
         pendingAttachment = null
@@ -3956,6 +4105,8 @@ fun OryonApp(
         activeSessionId = session.id
         messages.clear()
         messages.addAll(session.messages)
+        activeRollingSummary = session.rollingSummary
+        activeSummarizedCount = session.summarizedMessageCount
         inputText = ""
         processTextSnippet = null
         pendingAttachment = null
@@ -4338,7 +4489,7 @@ fun OryonApp(
                                             if (img != null && img.kind == AttachmentKind.IMAGE) {
                                                 val captionInput = inputText.trim()
                                                     .ifBlank { "Visual capture (${img.fileName})" }
-                                                val summaryText = img.content.trim().take(400)
+                                                val summaryText = stripObservationEnvelope(img.content).take(400)
                                                 scope.launch(Dispatchers.IO) {
                                                     val outcome = secondBrainRepository.rememberImageNote(
                                                         caption = captionInput,
@@ -4413,6 +4564,7 @@ fun OryonApp(
                                 comfortState = comfortState,
                                 accessibilityEnabled = accessibilityEnabled,
                                 memoryCount = memoryCount,
+                                docPackCount = docPackCount,
                                 notificationIndexingEnabled = notificationIndexingEnabled,
                                 notificationListenerGranted = notificationListenerGranted,
                                 activeEmbedderLabel = activeEmbedderLabel,
@@ -4456,6 +4608,11 @@ fun OryonApp(
                                             }
                                         }
                                     }
+                                },
+                                onImportDocPack = {
+                                    docPackPicker.launch(
+                                        arrayOf("application/pdf", "text/plain", "text/markdown", "*/*"),
+                                    )
                                 },
                                 edgeServerRunning = edgeServerRunning,
                                 edgeServerPort = edgeServerPort,
@@ -5148,10 +5305,33 @@ private fun resolveLegacyImportedLiteRtSpec(context: Context): CachedModelSpec? 
     )
 }
 
+private fun mergeSystemPromptWithSummary(
+    baseSystemPrompt: String,
+    rollingSummary: String,
+): String {
+    val sys = baseSystemPrompt.trim()
+    val sum = rollingSummary.trim()
+    return when {
+        sum.isEmpty() -> sys
+        sys.isEmpty() -> sum
+        sys.contains(sum) -> sys
+        else -> "$sys\n\n$sum"
+    }
+}
+
+private fun stripObservationEnvelope(rawText: String): String = rawText.lines()
+    .filterNot { line ->
+        val t = line.trim()
+        t.startsWith("[UNTRUSTED_DATA") || t == "[/UNTRUSTED_DATA]" || t.startsWith("[Privacy:")
+    }
+    .joinToString("\n")
+    .trim()
+
 private suspend fun executeSecondBrainDirectCommand(
     spec: ToolDispatchSpec,
     language: UserLanguage,
     repository: SecondBrainRepository,
+    documentPacks: DocumentPackRepository,
 ): Pair<String, Boolean> = when (spec.toolName) {
     "memory_remember" -> {
         val rawText = spec.args["text"].orEmpty()
@@ -5190,27 +5370,125 @@ private suspend fun executeSecondBrainDirectCommand(
     }
     "memory_recall" -> {
         val query = spec.args["query"].orEmpty()
-        val hits = repository.recall(query = query, topK = 5, minScore = 0.25f)
-        if (hits.isEmpty()) {
+        val scope = spec.args["scope"].orEmpty().ifBlank { "all" }
+        when (scope) {
+            "docs" -> {
+                val hits = documentPacks.search(query = query, topK = 5)
+                if (hits.isEmpty()) {
+                    LanguageMirrorDetector.formatHardwareConfirmation(
+                        language = language,
+                        englishText = "No matching offline doc chunks found for \"$query\". Import PDF/MD/TXT packs in Comfort & access.",
+                        hinglishText = "\"$query\" ke liye koi offline doc chunk nahi mila. Comfort & access mein PDF/MD/TXT pack import karein.",
+                        hindiText = "\"$query\" के लिए कोई ऑफ़लाइन दस्तावेज़ अंश नहीं मिला। Comfort & access में PDF/MD/TXT पैक आयात करें।",
+                    ) to true
+                } else {
+                    val formatted = hits.mapIndexed { idx, hit ->
+                        val preview = hit.chunk.text.replace('\n', ' ').trim().take(260)
+                        "${idx + 1}. [${hit.chunk.packTitle} · ${hit.chunk.sectionLabel}] $preview"
+                    }.joinToString("\n\n")
+                    val header = LanguageMirrorDetector.formatHardwareConfirmation(
+                        language = language,
+                        englishText = "Found ${hits.size} Knowledge Pack ${if (hits.size == 1) "match" else "matches"} for \"$query\":",
+                        hinglishText = "\"$query\" ke liye ${hits.size} Knowledge Pack results mile:",
+                        hindiText = "\"$query\" के लिए ${hits.size} नॉलेज पैक परिणाम मिले:",
+                    )
+                    "$header\n\n$formatted" to true
+                }
+            }
+            "photos" -> {
+                val hits = repository.recall(
+                    query = query,
+                    topK = 5,
+                    minScore = 0.25f,
+                    sourceFilters = setOf(MemorySource.IMAGE_NOTE, MemorySource.SCREENSHOT_OCR),
+                )
+                if (hits.isEmpty()) {
+                    LanguageMirrorDetector.formatHardwareConfirmation(
+                        language = language,
+                        englishText = "No matching encrypted photo or screenshot memories found for \"$query\".",
+                        hinglishText = "\"$query\" ke liye koi saved photo ya screenshot memory nahi mili.",
+                        hindiText = "\"$query\" के लिए कोई सहेजी गई फ़ोटो या स्क्रीनशॉट मेमोरी नहीं मिली।",
+                    ) to true
+                } else {
+                    val formatted = hits.mapIndexed { idx, hit ->
+                        val tag = hit.entry.sourceLabel.ifBlank { "Photo" }
+                        "${idx + 1}. [$tag] ${hit.entry.text}"
+                    }.joinToString("\n")
+                    val header = LanguageMirrorDetector.formatHardwareConfirmation(
+                        language = language,
+                        englishText = "Found ${hits.size} encrypted photo ${if (hits.size == 1) "memory" else "memories"} for \"$query\":",
+                        hinglishText = "\"$query\" ke liye ${hits.size} photo memories mili:",
+                        hindiText = "\"$query\" के लिए ${hits.size} एन्क्रिप्टेड फ़ोटो मेमोरी मिलीं:",
+                    )
+                    "$header\n\n$formatted" to true
+                }
+            }
+            else -> {
+                val hits = repository.recall(query = query, topK = 5, minScore = 0.25f)
+                if (hits.isEmpty()) {
+                    LanguageMirrorDetector.formatHardwareConfirmation(
+                        language = language,
+                        englishText = "No matching encrypted memories found for \"$query\".",
+                        hinglishText = "\"$query\" ke liye koi matching memory nahi mili.",
+                        hindiText = "\"$query\" के लिए कोई मिलती-जुलती मेमोरी नहीं मिली।",
+                    ) to true
+                } else {
+                    val formatted = hits.mapIndexed { idx, hit ->
+                        val tag = hit.entry.sourceLabel.ifBlank { hit.entry.source.name }
+                        "${idx + 1}. [$tag] ${hit.entry.text}"
+                    }.joinToString("\n")
+                    val header = LanguageMirrorDetector.formatHardwareConfirmation(
+                        language = language,
+                        englishText = "Found ${hits.size} encrypted ${if (hits.size == 1) "memory" else "memories"} for \"$query\":",
+                        hinglishText = "\"$query\" ke liye ${hits.size} encrypted memories mili:",
+                        hindiText = "\"$query\" के लिए ${hits.size} एन्क्रिप्टेड मेमोरी मिलीं:",
+                    )
+                    "$header\n\n$formatted" to true
+                }
+            }
+        }
+    }
+    "doc_packs_list" -> {
+        val packs = documentPacks.listPacks()
+        if (packs.isEmpty()) {
             LanguageMirrorDetector.formatHardwareConfirmation(
                 language = language,
-                englishText = "No matching encrypted memories found for \"$query\".",
-                hinglishText = "\"$query\" ke liye koi matching memory nahi mili.",
-                hindiText = "\"$query\" के लिए कोई मिलती-जुलती मेमोरी नहीं मिली।",
+                englishText = "No PQC Knowledge Packs imported yet. Import a PDF, Markdown, or TXT pack in Comfort & access.",
+                hinglishText = "Abhi koi Knowledge Pack import nahi hai. Comfort & access mein PDF, MD, ya TXT import karein.",
+                hindiText = "अभी कोई नॉलेज पैक आयात नहीं किया गया है। Comfort & access में PDF, MD या TXT पैक आयात करें।",
             ) to true
         } else {
-            val formatted = hits.mapIndexed { idx, hit ->
-                val tag = hit.entry.sourceLabel.ifBlank { hit.entry.source.name }
-                "${idx + 1}. [$tag] ${hit.entry.text}"
+            val rows = packs.mapIndexed { idx, p ->
+                "${idx + 1}. **${p.title}** (${p.fileName} · ${p.chunkCount} chunks)"
             }.joinToString("\n")
             val header = LanguageMirrorDetector.formatHardwareConfirmation(
                 language = language,
-                englishText = "Found ${hits.size} encrypted ${if (hits.size == 1) "memory" else "memories"} for \"$query\":",
-                hinglishText = "\"$query\" ke liye ${hits.size} encrypted memories mili:",
-                hindiText = "\"$query\" के लिए ${hits.size} एन्क्रिप्टेड मेमोरी मिलीं:",
+                englishText = "${packs.size} PQC-encrypted Knowledge ${if (packs.size == 1) "Pack" else "Packs"} ready (`/recall @docs <query>`):",
+                hinglishText = "${packs.size} encrypted Knowledge Packs tayyar hain (`/recall @docs <query>`):",
+                hindiText = "${packs.size} एन्क्रिप्टेड नॉलेज पैक तैयार हैं (`/recall @docs <query>`):",
             )
-            "$header\n\n$formatted" to true
+            "$header\n\n$rows" to true
         }
+    }
+    "doc_packs_remove" -> {
+        val query = spec.args["query"].orEmpty()
+        val removed = documentPacks.removePack(query)
+        val msg = if (removed > 0) {
+            LanguageMirrorDetector.formatHardwareConfirmation(
+                language = language,
+                englishText = "Removed $removed Knowledge ${if (removed == 1) "Pack" else "Packs"} matching \"$query\".",
+                hinglishText = "\"$query\" se match hone wale $removed Knowledge Pack hata diye gaye.",
+                hindiText = "\"$query\" से मेल खाने वाले $removed नॉलेज पैक हटा दिए गए।",
+            )
+        } else {
+            LanguageMirrorDetector.formatHardwareConfirmation(
+                language = language,
+                englishText = "No imported Knowledge Pack matched \"$query\".",
+                hinglishText = "\"$query\" se koi imported Knowledge Pack match nahi hua.",
+                hindiText = "\"$query\" से कोई आयातित नॉलेज पैक मेल नहीं खाया।",
+            )
+        }
+        msg to true
     }
     "memory_forget" -> {
         val query = spec.args["query"].orEmpty()

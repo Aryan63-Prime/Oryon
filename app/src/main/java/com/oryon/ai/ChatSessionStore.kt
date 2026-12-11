@@ -235,6 +235,12 @@ object ChatSessionStore {
             put("modelName", session.modelName)
             put("acceleratorName", session.acceleratorName)
             put("status", session.status.name)
+            if (session.rollingSummary.isNotBlank()) {
+                put("rollingSummary", session.rollingSummary)
+            }
+            if (session.summarizedMessageCount > 0) {
+                put("summarizedMessageCount", session.summarizedMessageCount)
+            }
             val msgsArr = JSONArray()
             session.messages.takeLast(MAX_MESSAGES_PER_SESSION).forEach { msg ->
                 msgsArr.put(serializeMessage(msg))
@@ -251,6 +257,8 @@ object ChatSessionStore {
         val status = runCatching {
             SessionStatus.valueOf(obj.optString("status", SessionStatus.COMPLETED.name))
         }.getOrDefault(SessionStatus.COMPLETED)
+        val rollingSummary = obj.optString("rollingSummary", "")
+        val summarizedMessageCount = obj.optInt("summarizedMessageCount", 0).coerceAtLeast(0)
 
         val msgsJson = obj.optJSONArray("messages") ?: JSONArray()
         val parsedMsgs = buildList(msgsJson.length()) {
@@ -268,6 +276,8 @@ object ChatSessionStore {
             acceleratorName = acceleratorName,
             messages = parsedMsgs,
             status = status,
+            rollingSummary = rollingSummary,
+            summarizedMessageCount = summarizedMessageCount,
         )
     }
 

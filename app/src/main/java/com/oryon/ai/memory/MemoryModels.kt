@@ -9,6 +9,7 @@ enum class MemorySource {
     VERIFIED_RECEIPT,
     NOTIFICATION,
     SCREENSHOT_OCR,
+    IMAGE_NOTE,
 }
 
 data class MemoryEntry(

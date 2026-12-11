@@ -14,6 +14,7 @@ import com.oryon.ai.crypto.OryonPqcEnvelopeCipher
 import com.oryon.ai.crypto.OryonPqcFileStore
 import com.oryon.ai.crypto.OryonPqcKeyManager
 import com.oryon.ai.crypto.OryonPqcVault
+import com.oryon.ai.memory.DocumentPackRepository
 import com.oryon.ai.memory.SecondBrainRepository
 import com.oryon.ai.memory.SecondBrainRuntime
 import com.oryon.ai.memory.SwappableEmbeddingProvider
@@ -27,6 +28,7 @@ data class RuntimeWarmupState(
     val sessions: List<ChatSession>,
     val workflows: List<CompiledWorkflow>,
     val memoryCount: Int,
+    val docPackCount: Int,
     val bearerToken: String,
     val activeEmbedderLabel: String,
     val hasExternalEmbedder: Boolean,
@@ -46,6 +48,11 @@ class OryonRuntimeController(
     val thermalConductor: ThermalSiliconConductor = ThermalSiliconConductor(context.applicationContext),
     val secondBrainEmbedder: SwappableEmbeddingProvider = SecondBrainRuntime.getEmbedder(context.applicationContext),
     val secondBrain: SecondBrainRepository = SecondBrainRuntime.getRepository(context.applicationContext),
+    val documentPacks: DocumentPackRepository = DocumentPackRepository(
+        filesDir = context.applicationContext.filesDir,
+        pqcFileStore = pqcFileStore,
+        embedder = secondBrainEmbedder,
+    ),
     val workflowStore: WorkflowStore = WorkflowStore,
     val chatSessionStore: ChatSessionStore = ChatSessionStore,
     val npuEngine: NpuLiteRtEngine = NpuLiteRtEngine(context.applicationContext),
@@ -100,12 +107,14 @@ class OryonRuntimeController(
         val loadedWorkflows = workflowStore.loadAll(appContext, pqcFileStore)
         SlashCommandRegistry.setCompiledWorkflows(loadedWorkflows)
         val memCount = secondBrain.count()
+        val packCount = documentPacks.count()
         SecondBrainRuntime.restoreSavedEmbedderIfNeeded(appContext)
 
         return RuntimeWarmupState(
             sessions = loadedSessions,
             workflows = loadedWorkflows,
             memoryCount = memCount,
+            docPackCount = packCount,
             bearerToken = localEdgeServer.bearerToken,
             activeEmbedderLabel = secondBrainEmbedder.activeLabel,
             hasExternalEmbedder = secondBrainEmbedder.isExternalActive,

@@ -136,6 +136,8 @@ data class ChatSession(
     val acceleratorName: String,
     val messages: List<ChatMessage>,
     val status: SessionStatus,
+    val rollingSummary: String = "",
+    val summarizedMessageCount: Int = 0,
 )
 
 data class RuntimeStep(

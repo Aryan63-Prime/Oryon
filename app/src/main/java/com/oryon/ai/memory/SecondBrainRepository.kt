@@ -112,6 +112,7 @@ class SecondBrainRepository(
         sourceFilter: MemorySource? = null,
         minScore: Float = DEFAULT_MIN_SCORE,
         nowMs: Long = System.currentTimeMillis(),
+        sourceFilters: Set<MemorySource>? = null,
     ): List<MemorySearchHit> {
         val cleanQuery = query.trim()
         if (cleanQuery.isEmpty() || topK <= 0) return emptyList()
@@ -126,6 +127,7 @@ class SecondBrainRepository(
             val hits = snapshot
                 .asSequence()
                 .filter { sourceFilter == null || it.source == sourceFilter }
+                .filter { sourceFilters == null || it.source in sourceFilters }
                 .filter { MemoryPrivacyFilter.shouldAllowIndexing(it.text) }
                 .map { entry ->
                     val entryVec = if (entry.embedding.size == embedder.dimensions) {
