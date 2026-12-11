@@ -1751,7 +1751,7 @@ fun TriSiliconHudPill(
 
     val hudTint = when (snapshot.thermalBudget.tier) {
         SiliconThermalTier.CRITICAL -> OryonColors.ErrorRed
-        SiliconThermalTier.THROTTLED -> Color(0xFFFFB74D)
+        SiliconThermalTier.THROTTLED -> OryonColors.AccentAmber
         else -> accentColor
     }
 

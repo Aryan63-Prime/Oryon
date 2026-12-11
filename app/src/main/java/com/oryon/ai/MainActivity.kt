@@ -1,6 +1,7 @@
 package com.oryon.ai
 
 import android.Manifest
+import android.app.ActivityManager
 import android.content.ComponentCallbacks2
 import android.content.Context
 import android.content.Intent
@@ -1094,7 +1095,17 @@ fun OryonApp(
 
             @Suppress("DEPRECATION") // TRIM_MEMORY_RUNNING_CRITICAL / COMPLETE / MODERATE remain dispatched below API 35 behavior shifts.
             override fun onTrimMemory(level: Int) {
-                val underPressure = level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL ||
+                val underCriticalForegroundPressure = level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL && run {
+                    val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+                    if (am != null) {
+                        val memInfo = ActivityManager.MemoryInfo()
+                        am.getMemoryInfo(memInfo)
+                        memInfo.lowMemory || memInfo.availMem <= memInfo.threshold.coerceAtLeast(640L * 1024L * 1024L)
+                    } else {
+                        true
+                    }
+                }
+                val underPressure = underCriticalForegroundPressure ||
                     level == ComponentCallbacks2.TRIM_MEMORY_COMPLETE ||
                     (level >= ComponentCallbacks2.TRIM_MEMORY_MODERATE && !latestIsGenerating)
                 if (underPressure && latestModelReady) {

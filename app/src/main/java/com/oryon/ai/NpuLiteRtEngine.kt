@@ -262,6 +262,8 @@ class NpuLiteRtEngine(private val context: Context) : AutoCloseable {
     private val stateRef = AtomicReference(EngineLifecycleState.IDLE)
     private val activeGenerateJob = AtomicReference<Job?>(null)
     private val activeConversationRef = AtomicReference<Conversation?>(null)
+    private val activeGeneratingConversationRef = AtomicReference<Conversation?>(null)
+    private val nativeLifecycleLock = Any()
 
     // Owned and mutated solely on the dedicated executor thread.
     private var engine: Engine? = null
@@ -613,6 +615,7 @@ class NpuLiteRtEngine(private val context: Context) : AutoCloseable {
 
                             hasConversationTurns = true
                             val activeConv = conv
+                            activeGeneratingConversationRef.set(activeConv)
                             try {
                                 activeConv.sendMessageAsync(
                                     turnContents,
@@ -663,7 +666,7 @@ class NpuLiteRtEngine(private val context: Context) : AutoCloseable {
                                         val remaining = MAX_OUTPUT_CHARS - emittedChars
                                         if (remaining <= 0) {
                                             truncated = true
-                                            runCatching { if (activeConv.isAlive) activeConv.cancelProcess() }
+                                            cancelConversationProcessSafely(activeConv)
                                             throw StreamStoppedException()
                                         }
                                         val clipped = if (piece.length > remaining) piece.substring(0, remaining) else piece
@@ -681,12 +684,12 @@ class NpuLiteRtEngine(private val context: Context) : AutoCloseable {
                                             rawBuf.indexOf("<tool_result", ignoreCase = true) >= 0
                                         ) {
                                             earlyStoppedOnToolCall = true
-                                            runCatching { if (activeConv.isAlive) activeConv.cancelProcess() }
+                                            cancelConversationProcessSafely(activeConv)
                                             throw StreamStoppedException()
                                         }
                                         if (clipped.length < piece.length) {
                                             truncated = true
-                                            runCatching { if (activeConv.isAlive) activeConv.cancelProcess() }
+                                            cancelConversationProcessSafely(activeConv)
                                             throw StreamStoppedException()
                                         }
                                     }
@@ -695,10 +698,12 @@ class NpuLiteRtEngine(private val context: Context) : AutoCloseable {
                                 if (!truncated && !earlyStoppedOnToolCall) cancelled = true
                             } catch (_: CancellationException) {
                                 cancelled = true
-                                runCatching { if (activeConv.isAlive) activeConv.cancelProcess() }
+                                cancelConversationProcessSafely(activeConv)
                             } catch (t: Throwable) {
                                 lastErrorThrowable = t
                                 errorMessage = t.message ?: t.javaClass.simpleName
+                            } finally {
+                                activeGeneratingConversationRef.compareAndSet(activeConv, null)
                             }
 
                             val err = lastErrorThrowable
@@ -816,17 +821,24 @@ class NpuLiteRtEngine(private val context: Context) : AutoCloseable {
         }
     }
 
+    private fun cancelConversationProcessSafely(targetConv: Conversation?) {
+        if (targetConv == null) return
+        synchronized(nativeLifecycleLock) {
+            if (activeGeneratingConversationRef.get() === targetConv && targetConv.isAlive) {
+                runCatching { targetConv.cancelProcess() }
+            }
+        }
+    }
+
     fun cancel() {
         cancelRequested.set(true)
         stateRef.compareAndSet(EngineLifecycleState.GENERATING, EngineLifecycleState.CANCELLING)
         phoneTools.cancelAllPendingConfirmations()
         if (closed.get()) return
-        val conv = activeConversationRef.get() ?: return
+        val conv = activeGeneratingConversationRef.get() ?: return
         runCatching {
             cancelExecutor.execute {
-                if (conv.isAlive) {
-                    runCatching { conv.cancelProcess() }
-                }
+                cancelConversationProcessSafely(conv)
             }
         }
     }
@@ -952,13 +964,11 @@ class NpuLiteRtEngine(private val context: Context) : AutoCloseable {
         stateRef.set(EngineLifecycleState.UNLOADED)
         phoneTools.cancelAllPendingConfirmations()
         activeGenerateJob.getAndSet(null)?.cancel()
-        val activeConv = activeConversationRef.get()
+        val activeConv = activeGeneratingConversationRef.get()
         if (activeConv != null) {
             runCatching {
                 cancelExecutor.execute {
-                    if (activeConv.isAlive) {
-                        runCatching { activeConv.cancelProcess() }
-                    }
+                    cancelConversationProcessSafely(activeConv)
                 }
             }
         }
@@ -970,10 +980,7 @@ class NpuLiteRtEngine(private val context: Context) : AutoCloseable {
         }
         runCatching {
             executor.execute {
-                val conv = activeConversationRef.get()
-                if (conv != null && conv.isAlive) {
-                    runCatching { conv.cancelProcess() }
-                }
+                cancelConversationProcessSafely(activeGeneratingConversationRef.get())
                 releaseResourcesOnExecutor()
                 executor.shutdown()
                 cancelExecutor.shutdown()
@@ -1433,8 +1440,11 @@ class NpuLiteRtEngine(private val context: Context) : AutoCloseable {
         val conv = conversation
         conversation = null
         activeConversationRef.set(null)
-        if (conv != null && conv.isAlive) {
-            runCatching { conv.close() }
+        synchronized(nativeLifecycleLock) {
+            activeGeneratingConversationRef.compareAndSet(conv, null)
+            if (conv != null && conv.isAlive) {
+                runCatching { conv.close() }
+            }
         }
     }
 
