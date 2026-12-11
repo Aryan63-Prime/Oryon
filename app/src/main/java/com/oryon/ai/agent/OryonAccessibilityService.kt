@@ -6,16 +6,24 @@ import android.accessibilityservice.GestureDescription
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.graphics.Bitmap
 import android.graphics.Path
 import android.graphics.Rect
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
 import android.text.InputType
+import android.view.Display
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityManager
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
+import androidx.annotation.RequiresApi
+import java.io.File
+import java.io.FileOutputStream
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
 
 data class PinnedUiTarget(
@@ -48,7 +56,7 @@ data class ActiveScreenSnapshot(
     val sensitiveRects: List<Rect> = emptyList(),
     val protectedWindowNotice: String? = null,
 ) {
-    fun toCompactPromptText(): String {
+        fun toCompactPromptText(): String {
         if (!enabled) {
             return "Accessibility service is disabled."
         }
@@ -75,6 +83,14 @@ data class ActiveScreenSnapshot(
     }
 }
 
+data class AnnotatedScreenCapture(
+    val status: String,
+    val imagePath: String? = null,
+    val snapshot: ActiveScreenSnapshot,
+    val message: String,
+    val redactedSensitiveCount: Int = snapshot.skippedPasswordCount,
+)
+
 /**
  * Local accessibility bridge for on-device screen understanding and opt-in navigation.
  * Pins node identity across snapshots and fails closed without blind coordinate taps.
@@ -85,6 +101,12 @@ class OryonAccessibilityService : AccessibilityService() {
         private const val MAX_VISIBLE_NODES = 40
         private const val MAX_TRAVERSAL_NODES = 600
         private const val MAX_LABEL_CHARS = 140
+        private const val SHARED_MEDIA_DIR = "shared_media"
+        private const val SOM_FILE_NAME = "som_latest.jpg"
+
+        private val screenshotExecutor = Executors.newSingleThreadExecutor { runnable ->
+            Thread(runnable, "oryon-som-capture").apply { isDaemon = true }
+        }
 
         @Volatile
         var instance: OryonAccessibilityService? = null
@@ -176,6 +198,142 @@ class OryonAccessibilityService : AccessibilityService() {
         fun performGlobalHome(): Pair<Boolean, String> =
             instance?.performGlobalHome()
                 ?: (false to "Accessibility service is unavailable.")
+
+        fun captureAnnotatedScreen(context: Context): AnnotatedScreenCapture {
+            val appCtx = context.applicationContext
+            val sharedDir = File(appCtx.cacheDir, SHARED_MEDIA_DIR).apply { mkdirs() }
+            val outFile = File(sharedDir, SOM_FILE_NAME)
+            // Always clear any stale screenshot before attempting a new capture.
+            runCatching { if (outFile.exists()) outFile.delete() }
+
+            val svc = instance
+            if (svc == null || !isServiceEnabled(appCtx)) {
+                latestSnapshotTargets.set(emptyList())
+                val emptySnap = ActiveScreenSnapshot(enabled = false, packageName = "", nodes = emptyList())
+                return AnnotatedScreenCapture(
+                    status = "accessibility_disabled",
+                    snapshot = emptySnap,
+                    message = "Oryon Screen Assistant accessibility service is disabled.",
+                )
+            }
+
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+                val snap = svc.readActiveScreenSnapshot()
+                return AnnotatedScreenCapture(
+                    status = "unsupported_os",
+                    snapshot = snap,
+                    message = "Visual screen capture requires Android 11 (API 30) or higher.",
+                )
+            }
+
+            val snapshot = svc.readActiveScreenSnapshot()
+            if (!snapshot.protectedWindowNotice.isNullOrBlank()) {
+                return AnnotatedScreenCapture(
+                    status = "protected_window",
+                    snapshot = snapshot,
+                    message = snapshot.protectedWindowNotice,
+                )
+            }
+
+            val (swBitmap, errorCode) = takeHardwareScreenshotBitmap(svc)
+            if (swBitmap == null) {
+                val isSecure = errorCode == ERROR_TAKE_SCREENSHOT_SECURE_WINDOW
+                val msg = if (isSecure) {
+                    "Screen capture blocked by FLAG_SECURE on the active protected window."
+                } else {
+                    "Unable to capture screen screenshot (error code $errorCode)."
+                }
+                return AnnotatedScreenCapture(
+                    status = if (isSecure) "protected_window" else "capture_failed",
+                    snapshot = snapshot,
+                    message = msg,
+                )
+            }
+
+            val annotated = try {
+                SetOfMarkAnnotator.annotate(
+                    source = swBitmap,
+                    targets = latestSnapshotTargets.get(),
+                    sensitiveRects = snapshot.sensitiveRects,
+                )
+            } finally {
+                swBitmap.recycle()
+            }
+
+            val savedOk = try {
+                FileOutputStream(outFile).use { fos ->
+                    annotated.compress(Bitmap.CompressFormat.JPEG, 88, fos)
+                }
+            } catch (_: Throwable) {
+                false
+            } finally {
+                annotated.recycle()
+            }
+
+            if (!savedOk || !outFile.exists() || outFile.length() <= 0L) {
+                runCatching { outFile.delete() }
+                return AnnotatedScreenCapture(
+                    status = "capture_failed",
+                    snapshot = snapshot,
+                    message = "Failed to save annotated Set-of-Mark screenshot.",
+                )
+            }
+
+            val pkg = snapshot.packageName.ifBlank { "active app" }
+            val redacted = snapshot.sensitiveRects.size.coerceAtLeast(snapshot.skippedPasswordCount)
+            return AnnotatedScreenCapture(
+                status = "ok",
+                imagePath = outFile.absolutePath,
+                snapshot = snapshot,
+                redactedSensitiveCount = redacted,
+                message = "Captured Dual-Eyes SoM view of $pkg (${snapshot.nodes.size} UI badges, $redacted redacted).",
+            )
+        }
+
+        @RequiresApi(Build.VERSION_CODES.R)
+        private fun takeHardwareScreenshotBitmap(svc: OryonAccessibilityService): Pair<Bitmap?, Int> {
+            val latch = CountDownLatch(1)
+            val resultBitmap = AtomicReference<Bitmap?>(null)
+            var failureCode = -1
+
+            val callback = object : TakeScreenshotCallback {
+                override fun onSuccess(screenshot: ScreenshotResult) {
+                    val hwBuffer = screenshot.hardwareBuffer
+                    val hwBitmap = try {
+                        Bitmap.wrapHardwareBuffer(hwBuffer, screenshot.colorSpace)
+                    } catch (_: Throwable) {
+                        null
+                    } finally {
+                        runCatching { hwBuffer.close() }
+                    }
+                    try {
+                        val swCopy = hwBitmap?.copy(Bitmap.Config.ARGB_8888, false)
+                        resultBitmap.set(swCopy)
+                    } catch (_: Throwable) {
+                        resultBitmap.set(null)
+                    } finally {
+                        hwBitmap?.recycle()
+                        latch.countDown()
+                    }
+                }
+
+                override fun onFailure(errorCode: Int) {
+                    failureCode = errorCode
+                    latch.countDown()
+                }
+            }
+
+            return try {
+                svc.takeScreenshot(Display.DEFAULT_DISPLAY, screenshotExecutor, callback)
+                if (!latch.await(5L, TimeUnit.SECONDS)) {
+                    null to -2
+                } else {
+                    resultBitmap.get() to failureCode
+                }
+            } catch (_: Throwable) {
+                null to -3
+            }
+        }
     }
 
     override fun onServiceConnected() {

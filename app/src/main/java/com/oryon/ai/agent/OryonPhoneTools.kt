@@ -64,6 +64,7 @@ class OryonPhoneTools(private val context: Context) : ToolSet {
 
         val KNOWN_TOOL_NAMES = setOf(
             "read_active_screen",
+            "capture_annotated_screen",
             "click_element",
             "type_text",
             "scroll_screen",
@@ -301,6 +302,90 @@ class OryonPhoneTools(private val context: Context) : ToolSet {
             "element_count" to snapshot.nodes.size,
             "screen_snapshot" to sanitizedSnapshot,
         )
+    }
+
+    @Tool(
+        description = "Capture a privacy-masked Set-of-Mark annotated screenshot of the active screen with numbered UI element badges for vision reasoning."
+    )
+    fun capture_annotated_screen(): Map<String, Any?> {
+        val stepId = UUID.randomUUID().toString()
+        val startNs = System.nanoTime()
+        emitStep(
+            stepId = stepId,
+            title = "Capturing Dual-Eyes screen",
+            detail = "Masking sensitive fields and rendering SoM badges...",
+            state = AgentStepState.RUNNING,
+        )
+
+        val capture = OryonAccessibilityService.captureAnnotatedScreen(context)
+        val latencyMs = elapsedMsSince(startNs)
+
+        when (capture.status) {
+            "accessibility_disabled" -> {
+                emitStep(
+                    stepId = stepId,
+                    title = "Waiting for your approval",
+                    detail = "Enable Oryon Screen Assistant in Accessibility settings",
+                    state = AgentStepState.WAITING_APPROVAL,
+                    latencyMs = latencyMs,
+                )
+                activeListener?.onAccessibilityOnboardingNeeded()
+                return mapOf(
+                    "status" to "accessibility_disabled",
+                    "message" to "Oryon Screen Assistant accessibility service is disabled. Prompted onboarding so the user can enable it.",
+                )
+            }
+            "protected_window" -> {
+                emitStep(
+                    stepId = stepId,
+                    title = "Dual-Eyes capture blocked",
+                    detail = "${capture.message} · ${latencyMs} ms",
+                    state = AgentStepState.PAUSED,
+                    latencyMs = latencyMs,
+                )
+                return mapOf(
+                    "status" to "protected_window",
+                    "message" to capture.message,
+                )
+            }
+            "ok" -> {
+                val pkgLabel = capture.snapshot.packageName.ifBlank { "foreground app" }
+                val sanitizedSnapshot = UntrustedObservationSanitizer.wrap(
+                    sourceLabel = "screen:$pkgLabel",
+                    rawText = capture.snapshot.toCompactPromptText(),
+                )
+                emitStep(
+                    stepId = stepId,
+                    title = "Verified · Dual-Eyes SoM ready",
+                    detail = "${capture.snapshot.nodes.size} UI badges · ${capture.redactedSensitiveCount} masked · ${latencyMs} ms",
+                    state = AgentStepState.VERIFIED,
+                    latencyMs = latencyMs,
+                )
+                activeListener?.onVerifiedToolExecuted(ToolDispatchSpec("capture_annotated_screen"))
+                return mapOf(
+                    "status" to "ok",
+                    "package_name" to pkgLabel,
+                    "element_count" to capture.snapshot.nodes.size,
+                    "redacted_count" to capture.redactedSensitiveCount,
+                    "image_path" to capture.imagePath.orEmpty(),
+                    "screen_snapshot" to sanitizedSnapshot,
+                    "message" to capture.message,
+                )
+            }
+            else -> {
+                emitStep(
+                    stepId = stepId,
+                    title = "Dual-Eyes capture unavailable",
+                    detail = "${capture.message} · ${latencyMs} ms",
+                    state = AgentStepState.PAUSED,
+                    latencyMs = latencyMs,
+                )
+                return mapOf(
+                    "status" to capture.status,
+                    "message" to capture.message,
+                )
+            }
+        }
     }
 
     @Tool(
@@ -1444,6 +1529,7 @@ class OryonPhoneTools(private val context: Context) : ToolSet {
             prepare_sms_draft(recipient, message)
         override fun getDeviceStatus(): Map<String, Any?> = get_device_status()
         override fun calculateMath(expression: String): Map<String, Any?> = calculate_math(expression)
+        override fun captureAnnotatedScreen(): Map<String, Any?> = capture_annotated_screen()
     }
 
     /**

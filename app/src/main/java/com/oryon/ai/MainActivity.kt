@@ -66,6 +66,7 @@ import com.oryon.ai.agent.ActionRiskLevel
 import com.oryon.ai.agent.AgentExecutionListener
 import com.oryon.ai.agent.AgentStepState
 import com.oryon.ai.agent.AgentStepUpdate
+import com.oryon.ai.agent.CalibratedEmbeddingDecisionScorer
 import com.oryon.ai.agent.CompiledWorkflow
 import com.oryon.ai.agent.DecisionRouteResult
 import com.oryon.ai.agent.LanguageMirrorDetector
@@ -84,10 +85,12 @@ import com.oryon.ai.agent.UserLanguage
 import com.oryon.ai.agent.VerifiedChangeRecord
 import com.oryon.ai.agent.WorkflowExecutor
 import com.oryon.ai.agent.WorkflowStore
+import com.oryon.ai.memory.ExternalEmbedderConfig
 import com.oryon.ai.memory.MemorySource
 import com.oryon.ai.memory.RememberOutcome
 import com.oryon.ai.memory.SecondBrainRepository
 import com.oryon.ai.memory.SecondBrainRuntime
+import com.oryon.ai.memory.SwappableEmbeddingProvider
 import com.oryon.ai.runtime.PredictivePrefillController
 import com.oryon.ai.runtime.SiliconThermalTier
 import com.oryon.ai.runtime.ThermalSiliconConductor
@@ -244,9 +247,14 @@ fun OryonApp(
     val listState = rememberLazyListState()
 
     val npuEngine = remember(context) { NpuLiteRtEngine(context.applicationContext) }
-    val neuralOsRouter = remember { NeuralOsRouter() }
     val thermalConductor = remember(context) { ThermalSiliconConductor(context.applicationContext) }
+    val secondBrainEmbedder = remember(context) { SecondBrainRuntime.getEmbedder(context.applicationContext) }
     val secondBrainRepository = remember(context) { SecondBrainRuntime.getRepository(context.applicationContext) }
+    val neuralOsRouter = remember(secondBrainEmbedder) {
+        NeuralOsRouter(
+            neuralScorer = CalibratedEmbeddingDecisionScorer(secondBrainEmbedder),
+        )
+    }
     val audioRecorder = remember(context) { LocalAudioRecorder(context.applicationContext) }
     val runtimeMutex = remember { Mutex() }
     val sessionSaveMutex = remember { Mutex() }
@@ -324,6 +332,9 @@ fun OryonApp(
     var pendingMacroSource by remember { mutableStateOf<Pair<String, List<ToolDispatchSpec>>?>(null) }
     var savedWorkflows by remember { mutableStateOf<List<CompiledWorkflow>>(emptyList()) }
     var memoryCount by remember { mutableIntStateOf(0) }
+    var activeEmbedderLabel by remember { mutableStateOf(secondBrainEmbedder.activeLabel) }
+    var hasExternalEmbedder by remember { mutableStateOf(secondBrainEmbedder.isExternalActive) }
+    var isReindexingMemories by remember { mutableStateOf(false) }
     var notificationIndexingEnabled by remember(context) {
         mutableStateOf(SecondBrainRuntime.isNotificationIndexingEnabled(context))
     }
@@ -1227,6 +1238,13 @@ fun OryonApp(
         savedWorkflows = loadedWorkflows
         SlashCommandRegistry.setCompiledWorkflows(loadedWorkflows)
         memoryCount = secondBrainRepository.count()
+        val restoredEmbedder = withContext(Dispatchers.IO) {
+            SecondBrainRuntime.restoreSavedEmbedderIfNeeded(context)
+        }
+        if (restoredEmbedder != null) {
+            activeEmbedderLabel = secondBrainEmbedder.activeLabel
+            hasExternalEmbedder = secondBrainEmbedder.isExternalActive
+        }
     }
 
     // Auto-restore the user's last loaded external model (.litertlm / .gguf) if present,
@@ -1544,6 +1562,51 @@ fun OryonApp(
         }
     }
 
+    // Android SAF picker for optional EmbeddingGemma / LiteRT-LM embedding model
+    val embedderPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument(),
+    ) { uri: Uri? ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        scope.launch(Dispatchers.IO) {
+            val res = runCatching {
+                val meta = querySelectedModelMeta(context, uri)
+                require(meta.displayName.lowercase(Locale.US).endsWith(".litertlm")) {
+                    "Unsupported file '${meta.displayName}'. Select an embedding .litertlm model."
+                }
+                val dst = cacheUriToFile(
+                    context = context,
+                    uri = uri,
+                    meta = meta,
+                    targetFileName = "imported_embedder.litertlm",
+                    metaFileName = "imported_embedder.meta",
+                )
+                val cfg = ExternalEmbedderConfig(
+                    modelPath = dst.absolutePath,
+                    displayName = formatModelTitle(meta.displayName),
+                    backendPreference = ExternalEmbedderConfig.BACKEND_CPU,
+                )
+                SecondBrainRuntime.activateExternalEmbedder(context, cfg).getOrThrow()
+            }
+            withContext(Dispatchers.Main) {
+                activeEmbedderLabel = secondBrainEmbedder.activeLabel
+                hasExternalEmbedder = secondBrainEmbedder.isExternalActive
+                res.onSuccess { label ->
+                    Toast.makeText(
+                        context,
+                        "Activated $label · tap Re-index Memories if needed",
+                        Toast.LENGTH_LONG,
+                    ).show()
+                }.onFailure { err ->
+                    Toast.makeText(
+                        context,
+                        err.message ?: "Failed to activate external embedder",
+                        Toast.LENGTH_LONG,
+                    ).show()
+                }
+            }
+        }
+    }
+
     // Android SAF picker for attaching a local text/code document
     val attachmentPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument(),
@@ -1757,13 +1820,32 @@ fun OryonApp(
 
     fun buildRouterRuntimeStep(route: DecisionRouteResult): RuntimeStep {
         val pct = (route.confidence * 100f).toInt()
+        val tierSuffix = if (route.tier == RouterTier.SINGLE_PASS_NEURAL) " (${route.tier.name})" else ""
         return RuntimeStep(
             id = "router-${route.tier.name}",
-            title = "Router · ${route.latencyMs} ms · ${pct}%",
+            title = "Router · ${route.latencyMs} ms · ${pct}%$tierSuffix",
             detail = "${route.tier.name} · ${route.riskLevel.name} · ${route.language.name}",
             status = StepStatus.COMPLETED,
             isAgentStep = true,
         )
+    }
+
+    fun buildDualEyesVisionPrompt(question: String, resObj: org.json.JSONObject?): String {
+        val screenSnapshot = resObj?.optString("screen_snapshot", "")?.trim().orEmpty()
+        val pkgName = resObj?.optString("package_name", "foreground app")?.trim().orEmpty()
+            .ifBlank { "foreground app" }
+        return buildString {
+            appendLine("A privacy-masked Dual-Eyes Set-of-Mark screenshot of $pkgName is attached.")
+            appendLine("Password/sensitive regions are blacked out; interactive controls carry numbered SoM badges.")
+            appendLine("Inspect the attached image and UI node list directly without calling capture_annotated_screen again.")
+            if (screenSnapshot.isNotEmpty()) {
+                appendLine()
+                appendLine(screenSnapshot)
+            }
+            appendLine()
+            append("User request: ")
+            append(question)
+        }
     }
 
     fun createUiTurnAgentListener(
@@ -1879,6 +1961,7 @@ fun OryonApp(
         replyIdx: Int,
         route: DecisionRouteResult,
         userPrompt: String,
+        onHandoffToVision: ((visionPrompt: String, attachment: OryonAttachment, extraSteps: List<RuntimeStep>) -> Unit)? = null,
     ) {
         val spec = route.directTool ?: return
         val myGenEpoch = generationEpoch.incrementAndGet()
@@ -1919,6 +2002,7 @@ fun OryonApp(
                 composeSteps = ::composeDirectSteps,
                 trailingStepDetail = "Finalizing verified result...",
             )
+            var handedOffToVision = false
 
             try {
                 npuEngine.setAgentListener(turnAgentListener)
@@ -1997,10 +2081,98 @@ fun OryonApp(
                 )
                 if (generationEpoch.get() != myGenEpoch || !isActive) return@launch
 
-                val parsedStatus = runCatching {
-                    org.json.JSONObject(resultJson).optString("status", "").lowercase()
-                }.getOrDefault("")
+                val resObj = runCatching { org.json.JSONObject(resultJson) }.getOrNull()
+                val parsedStatus = resObj?.optString("status", "")?.lowercase().orEmpty()
                 val actionPausedOrFailed = parsedStatus.isNotEmpty() && parsedStatus != "ok"
+
+                if (spec.toolName == "capture_annotated_screen" && !actionPausedOrFailed) {
+                    val somPath = resObj?.optString("image_path", "")?.trim().orEmpty()
+                    val somFile = somPath.takeIf { it.isNotEmpty() }?.let(::File)
+                    val visionSupported = modelReady && activeRuntime == ActiveRuntime.LITERT_NPU && liteRtCaps.supportsVision
+                    val questionPrompt = spec.args["prompt"]?.trim().orEmpty()
+                    if (somFile != null && somFile.exists() && somFile.length() > 0L) {
+                        val somAttachment = OryonAttachment(
+                            kind = AttachmentKind.IMAGE,
+                            fileName = somFile.name,
+                            sizeLabel = formatBytesCompact(somFile.length()),
+                            content = resObj?.optString("screen_snapshot", "").orEmpty(),
+                            localFilePath = somFile.absolutePath,
+                        )
+                        if (questionPrompt.isNotBlank() && visionSupported && onHandoffToVision != null) {
+                            val visionPrompt = buildDualEyesVisionPrompt(questionPrompt, resObj)
+                            val visionExtraSteps = synchronized(agentLock) { liveAgentSteps.toList() } + listOf(
+                                RuntimeStep(
+                                    title = "Dual-Eyes attachment ready",
+                                    detail = "${somAttachment.fileName} (${somAttachment.sizeLabel})",
+                                    status = StepStatus.COMPLETED,
+                                ),
+                            )
+                            val verifiedSnapshot = synchronized(agentLock) { liveChanges.toList() }
+                            handedOffToVision = true
+                            npuEngine.setAgentListener(null)
+                            withContext(Dispatchers.Main) {
+                                if (generationEpoch.get() != myGenEpoch) return@withContext
+                                if (replyIdx in messages.indices) {
+                                    messages[replyIdx] = messages[replyIdx].copy(
+                                        verifiedChanges = verifiedSnapshot,
+                                    )
+                                }
+                                onHandoffToVision(visionPrompt, somAttachment, visionExtraSteps)
+                            }
+                            return@launch
+                        }
+
+                        val baseSummary = PromptReActAgent.formatDirectToolSummary(
+                            toolName = spec.toolName,
+                            args = argsJson,
+                            resultJson = resultJson,
+                            language = route.language,
+                        )
+                        val visionHint = if (visionSupported) {
+                            LanguageMirrorDetector.formatHardwareConfirmation(
+                                language = route.language,
+                                englishText = "Attached ${somAttachment.fileName} for visual follow-up questions.",
+                                hinglishText = "${somAttachment.fileName} visual follow-up sawalon ke liye attach kar diya hai.",
+                                hindiText = "दृश्य फ़ॉलो-अप प्रश्नों के लिए ${somAttachment.fileName} संलग्न कर दिया गया है।",
+                            )
+                        } else {
+                            LanguageMirrorDetector.formatHardwareConfirmation(
+                                language = route.language,
+                                englishText = "Saved ${somAttachment.fileName}; load a vision-capable .litertlm model (e.g., Gemma-4) for visual reasoning.",
+                                hinglishText = "${somAttachment.fileName} save ho gaya hai; visual reasoning ke liye vision-capable .litertlm model load karein.",
+                                hindiText = "${somAttachment.fileName} सहेजा गया है; दृश्य विश्लेषण के लिए विज़न-सक्षम .litertlm मॉडल लोड करें।",
+                            )
+                        }
+                        val doneSteps = composeDirectSteps(
+                            RuntimeStep(
+                                title = "Verified output",
+                                detail = "Dual-Eyes SoM · 0 LLM tokens",
+                                status = StepStatus.COMPLETED,
+                            ),
+                        )
+                        val finalChanges = synchronized(agentLock) { liveChanges.toList() }
+                        withContext(Dispatchers.Main) {
+                            if (generationEpoch.get() != myGenEpoch) return@withContext
+                            if (visionSupported) {
+                                pendingAttachment = somAttachment
+                            }
+                            if (replyIdx in messages.indices) {
+                                messages[replyIdx] = messages[replyIdx].copy(
+                                    text = "$baseSummary\n\n$visionHint",
+                                    stats = "Router · ${route.latencyMs} ms · 0 tok",
+                                    modelName = modelNameForTurn,
+                                    acceleratorName = acceleratorNameForTurn,
+                                    steps = doneSteps,
+                                    verifiedChanges = finalChanges,
+                                )
+                                runCatching { listState.animateScrollToItem(replyIdx) }
+                            }
+                            upsertActiveSession()
+                            deviceTelemetry = queryDeviceTelemetry(context)
+                        }
+                        return@launch
+                    }
+                }
 
                 val replyText = PromptReActAgent.formatDirectToolSummary(
                     toolName = spec.toolName,
@@ -2058,8 +2230,10 @@ fun OryonApp(
                     }
                 }
             } finally {
-                npuEngine.setAgentListener(null)
-                npuEngine.cancelPendingConfirmations()
+                if (!handedOffToVision) {
+                    npuEngine.setAgentListener(null)
+                    npuEngine.cancelPendingConfirmations()
+                }
                 withContext(NonCancellable + Dispatchers.Main) {
                     if (generationEpoch.get() == myGenEpoch) {
                         if (pendingPhoneAction != null) {
@@ -2578,6 +2752,24 @@ fun OryonApp(
                                     toolName = parsedCall.name,
                                     args = parsedCall.args,
                                 )
+                                val nextSomImagePath = if (
+                                    parsedCall.name == "capture_annotated_screen" &&
+                                    runtimeForTurn == ActiveRuntime.LITERT_NPU &&
+                                    liteRtCaps.supportsVision
+                                ) {
+                                    runCatching {
+                                        val obj = org.json.JSONObject(toolResultJson)
+                                        if (obj.optString("status", "").equals("ok", ignoreCase = true)) {
+                                            obj.optString("image_path", "")
+                                                .trim()
+                                                .takeIf { p -> p.isNotEmpty() && File(p).let { it.exists() && it.length() > 0L } }
+                                        } else {
+                                            null
+                                        }
+                                    }.getOrNull()
+                                } else {
+                                    null
+                                }
                                 lastToolSummary = PromptReActAgent.synthesizeToolSummary(
                                     toolName = parsedCall.name,
                                     args = parsedCall.args,
@@ -2597,6 +2789,7 @@ fun OryonApp(
                                     )
                                 )
                                 forceResyncNext = parsedCall.hadTrailingHallucinatedResult
+                                passImagePath = nextSomImagePath
 
                                 if (stepIdx < PromptReActAgent.MAX_REACT_STEPS - 1) {
                                     currentPrompt = PromptReActAgent.formatToolObservationPrompt(parsedCall.name, toolResultJson)
@@ -2611,12 +2804,14 @@ fun OryonApp(
                                             "Reply concisely in plain text summarizing the result with NO <tool_call> tags."
                                     val synthRes = npuEngine.generate(
                                         prompt = synthPrompt,
+                                        imagePath = passImagePath,
                                         recentHistory = recentHistory + reactTurns,
                                         forceHistoryResync = forceResyncNext,
                                         inferenceConfig = inferCfg,
                                         onThought = ::appendThoughtText,
                                         onToken = { chunk -> synthFilter.accept(chunk, ::appendStreamText) },
                                     )
+                                    passImagePath = null
                                     synthFilter.flushVisibleTail(::appendStreamText)
                                     resolvedRes = synthRes
                                     val synthRaw = synchronized(streamLock) {
@@ -3474,6 +3669,21 @@ fun OryonApp(
                     replyIdx = replyIdx,
                     route = route,
                     userPrompt = displayPrompt,
+                    onHandoffToVision = { visionPrompt, somAttachment, visionExtraSteps ->
+                        executeGenerationTurn(
+                            replyIdx = replyIdx,
+                            modelPrompt = visionPrompt,
+                            baseReplyText = "",
+                            baseThoughtText = "",
+                            attached = somAttachment,
+                            recentHistory = recentHistory,
+                            turnLanguageDirective = LanguageMirrorDetector.systemPromptDirective(route.language),
+                            initialRouterStep = routerStep,
+                            extraInitialSteps = visionExtraSteps,
+                            forceToolsEnabled = (oryonMode == OryonMode.AGENT && toolsEnabled),
+                            goalPromptForTrace = displayPrompt,
+                        )
+                    },
                 )
                 else -> {
                     val detectedLang = route?.language ?: LanguageMirrorDetector.detect(displayPrompt)
@@ -3871,7 +4081,7 @@ fun OryonApp(
                                         SlashCommandPopup(
                                             suggestions = slashSuggestions,
                                             onSelect = { spec ->
-                                                inputText = if (spec.command in setOf("/status", "/device", "/screen", "/read")) {
+                                                inputText = if (spec.command in setOf("/status", "/device", "/screen", "/read", "/eyes", "/vision")) {
                                                     spec.command
                                                 } else {
                                                     "${spec.command} "
@@ -3993,6 +4203,48 @@ fun OryonApp(
                                 memoryCount = memoryCount,
                                 notificationIndexingEnabled = notificationIndexingEnabled,
                                 notificationListenerGranted = notificationListenerGranted,
+                                activeEmbedderLabel = activeEmbedderLabel,
+                                hasExternalEmbedder = hasExternalEmbedder,
+                                isReindexingMemories = isReindexingMemories,
+                                onSelectExternalEmbedder = {
+                                    embedderPicker.launch(arrayOf("*/*"))
+                                },
+                                onResetEmbedderToDefault = {
+                                    SecondBrainRuntime.resetEmbedderToDefault(context)
+                                    activeEmbedderLabel = secondBrainEmbedder.activeLabel
+                                    hasExternalEmbedder = secondBrainEmbedder.isExternalActive
+                                    Toast.makeText(
+                                        context,
+                                        "Reverted embedder to ${SwappableEmbeddingProvider.DEFAULT_LABEL}",
+                                        Toast.LENGTH_SHORT,
+                                    ).show()
+                                },
+                                onReindexMemories = {
+                                    if (!isReindexingMemories) {
+                                        isReindexingMemories = true
+                                        scope.launch(Dispatchers.IO) {
+                                            val res = runCatching { secondBrainRepository.reindexAll() }
+                                            val updatedCount = runCatching { secondBrainRepository.count() }.getOrDefault(memoryCount)
+                                            withContext(Dispatchers.Main) {
+                                                isReindexingMemories = false
+                                                memoryCount = updatedCount
+                                                res.onSuccess { n ->
+                                                    Toast.makeText(
+                                                        context,
+                                                        "Re-indexed $n Second Brain memories with $activeEmbedderLabel",
+                                                        Toast.LENGTH_SHORT,
+                                                    ).show()
+                                                }.onFailure { err ->
+                                                    Toast.makeText(
+                                                        context,
+                                                        err.message ?: "Re-index failed",
+                                                        Toast.LENGTH_SHORT,
+                                                    ).show()
+                                                }
+                                            }
+                                        }
+                                    }
+                                },
                                 edgeServerRunning = edgeServerRunning,
                                 edgeServerPort = edgeServerPort,
                                 edgeAllowLan = edgeAllowLan,

@@ -39,6 +39,12 @@ object PromptReActAgent {
         "read_screen" to ("read_active_screen" to emptyMap()),
         "get_screen" to ("read_active_screen" to emptyMap()),
         "inspect_screen" to ("read_active_screen" to emptyMap()),
+        "capture_annotated_screen" to ("capture_annotated_screen" to emptyMap()),
+        "capture_screen" to ("capture_annotated_screen" to emptyMap()),
+        "annotated_screen" to ("capture_annotated_screen" to emptyMap()),
+        "vision_screen" to ("capture_annotated_screen" to emptyMap()),
+        "som_capture" to ("capture_annotated_screen" to emptyMap()),
+        "eyes" to ("capture_annotated_screen" to emptyMap()),
         "click_element" to ("click_element" to emptyMap()),
         "tap_element" to ("click_element" to emptyMap()),
         "click" to ("click_element" to emptyMap()),
@@ -149,6 +155,7 @@ Available local tools:
 - toggle_flashlight(enabled: bool)
 - open_app(app_name: string)
 - read_active_screen()
+- capture_annotated_screen()
 - click_element(index: int)
 - type_text(index: int, text: string)
 - scroll_screen(direction: "down"|"up")
@@ -593,6 +600,7 @@ Do NOT apologize, refuse, or say you cannot access device features before callin
         val normArgs = coerceArgsForTool(canonicalName, args, implied)
         return when (canonicalName) {
             "read_active_screen" -> handler.readActiveScreen()
+            "capture_annotated_screen" -> handler.captureAnnotatedScreen()
             "click_element" -> {
                 val idx = coerceIntArg(normArgs, "index", "idx", "element_index")
                 if (idx == null) {
@@ -1238,6 +1246,19 @@ Do NOT apologize, refuse, or say you cannot access device features before callin
                     englishText = "Read $count visible elements on $pkg.",
                     hinglishText = "$pkg par $count visible elements read kiye.",
                     hindiText = "$pkg पर $count दृश्य तत्व पढ़े गए।",
+                )
+                if (snapshotText.isNotEmpty()) "$header\n\n$snapshotText" else header
+            }
+            "capture_annotated_screen" -> {
+                val count = res.optInt("element_count", 0)
+                val redacted = res.optInt("redacted_count", 0)
+                val pkg = res.optString("package_name", "screen").trim().ifBlank { "screen" }
+                val snapshotText = res.optString("screen_snapshot", "").trim()
+                val header = LanguageMirrorDetector.formatHardwareConfirmation(
+                    language = language,
+                    englishText = "Dual-Eyes captured $pkg with $count numbered Set-of-Mark badges ($redacted redacted).",
+                    hinglishText = "Dual-Eyes ne $pkg capture kiya ($count numbered SoM badges, $redacted redacted).",
+                    hindiText = "Dual-Eyes ने $pkg को $count नंबर वाले SoM बैज के साथ कैप्चर किया ($redacted छिपाए गए)।",
                 )
                 if (snapshotText.isNotEmpty()) "$header\n\n$snapshotText" else header
             }

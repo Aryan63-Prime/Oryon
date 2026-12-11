@@ -642,6 +642,12 @@ fun ComfortAndAccessScreen(
     memoryCount: Int,
     notificationIndexingEnabled: Boolean,
     notificationListenerGranted: Boolean,
+    activeEmbedderLabel: String = "Deterministic 256d (Default)",
+    hasExternalEmbedder: Boolean = false,
+    isReindexingMemories: Boolean = false,
+    onSelectExternalEmbedder: () -> Unit = {},
+    onResetEmbedderToDefault: () -> Unit = {},
+    onReindexMemories: () -> Unit = {},
     edgeServerRunning: Boolean,
     edgeServerPort: Int,
     edgeAllowLan: Boolean,
@@ -955,6 +961,102 @@ fun ComfortAndAccessScreen(
                 }
 
                 Spacer(modifier = Modifier.height(14.dp))
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(OryonColors.GlassInset)
+                        .border(BorderStroke(1.dp, OryonColors.BorderSubtle), RoundedCornerShape(16.dp))
+                        .padding(horizontal = 13.dp, vertical = 11.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
+                            Text(
+                                text = "EMBEDDING ENGINE",
+                                color = OryonColors.Muted,
+                                fontSize = 9.5.sp,
+                                letterSpacing = 1.1.sp,
+                            )
+                            Spacer(modifier = Modifier.height(2.dp))
+                            Text(
+                                text = activeEmbedderLabel,
+                                color = if (hasExternalEmbedder) accentColor else OryonColors.Primary,
+                                fontSize = 12.sp,
+                                fontFamily = FontFamily.Monospace,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(OryonColors.Card)
+                                    .border(
+                                        BorderStroke(1.dp, accentColor.copy(alpha = 0.45f)),
+                                        RoundedCornerShape(12.dp),
+                                    )
+                                    .clickable(onClick = onSelectExternalEmbedder)
+                                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                            ) {
+                                Text(
+                                    text = if (hasExternalEmbedder) "Swap .litertlm" else "Load .litertlm",
+                                    color = accentColor,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Medium,
+                                )
+                            }
+                            if (hasExternalEmbedder) {
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(12.dp))
+                                        .background(OryonColors.Card)
+                                        .border(
+                                            BorderStroke(1.dp, OryonColors.BorderSubtle),
+                                            RoundedCornerShape(12.dp),
+                                        )
+                                        .clickable(onClick = onResetEmbedderToDefault)
+                                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                                ) {
+                                    Text("Reset", color = OryonColors.Secondary, fontSize = 11.sp)
+                                }
+                            }
+                        }
+                    }
+
+                    val canReindex = memoryCount > 0 && !isReindexingMemories
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(40.dp)
+                            .alpha(if (canReindex) 1f else 0.48f)
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(OryonColors.Card)
+                            .border(
+                                BorderStroke(
+                                    1.dp,
+                                    if (canReindex) accentColor.copy(alpha = 0.45f) else OryonColors.BorderSubtle,
+                                ),
+                                RoundedCornerShape(14.dp),
+                            )
+                            .clickable(enabled = canReindex, onClick = onReindexMemories),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = if (isReindexingMemories) "Re-indexing vectors..." else "Re-index Memories",
+                            color = if (canReindex) accentColor else OryonColors.Muted,
+                            fontSize = 12.5.sp,
+                            fontWeight = FontWeight.Medium,
+                        )
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(12.dp))
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()

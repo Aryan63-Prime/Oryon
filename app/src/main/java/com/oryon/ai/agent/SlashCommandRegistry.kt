@@ -80,6 +80,13 @@ object SlashCommandRegistry {
             description = "Delete matching memories from Second Brain (0 tok)",
             riskLevel = ActionRiskLevel.SAFE_REVERSIBLE,
         ),
+        SlashCommandSpec(
+            command = "/eyes",
+            aliases = listOf("/vision"),
+            usage = "/eyes [question]",
+            description = "Capture privacy-masked Dual-Eyes SoM screenshot",
+            riskLevel = ActionRiskLevel.SAFE_READ_ONLY,
+        ),
     )
 
     fun isBuiltInCommand(slashName: String): Boolean {
@@ -301,6 +308,20 @@ object SlashCommandRegistry {
                     latencyMs = elapsedMs,
                     directTool = ToolDispatchSpec("memory_forget", mapOf("query" to query)),
                     rationale = "Encrypted Second Brain selective erase",
+                )
+            }
+            "/eyes", "/vision" -> {
+                val promptArg = trimmed.drop(cmd.length).trim()
+                val args = if (promptArg.isNotEmpty()) mapOf("prompt" to promptArg) else emptyMap()
+                DecisionRouteResult(
+                    intent = RouteIntent.DIRECT_TOOL,
+                    riskLevel = ActionRiskLevel.SAFE_READ_ONLY,
+                    confidence = 1.0f,
+                    language = language,
+                    tier = RouterTier.SLASH_COMMAND,
+                    latencyMs = elapsedMs,
+                    directTool = ToolDispatchSpec("capture_annotated_screen", args),
+                    rationale = "Live Dual-Eyes Set-of-Mark capture",
                 )
             }
             else -> null

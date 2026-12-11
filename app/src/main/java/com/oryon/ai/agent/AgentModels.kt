@@ -81,4 +81,8 @@ interface OryonToolHandler {
     fun prepareSmsDraft(recipient: String, message: String): Map<String, Any?>
     fun getDeviceStatus(): Map<String, Any?>
     fun calculateMath(expression: String): Map<String, Any?>
+    fun captureAnnotatedScreen(): Map<String, Any?> = mapOf(
+        "status" to "unsupported",
+        "message" to "Annotated screen capture is not available in this context.",
+    )
 }

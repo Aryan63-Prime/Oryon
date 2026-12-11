@@ -84,5 +84,21 @@ class SlashCommandRegistryTest {
         assertEquals("Running 10m late", sms.directTool?.args?.get("message"))
         assertEquals(ActionRiskLevel.EXTERNAL_CONFIRM, sms.riskLevel)
         assertFalse(sms.canAutoExecute())
+
+        val eyesSuggestions = SlashCommandRegistry.filterSuggestions("/ey")
+        assertEquals(listOf("/eyes"), eyesSuggestions.map { it.command })
+        val visionAliasSuggestions = SlashCommandRegistry.filterSuggestions("/vi")
+        assertEquals(listOf("/eyes"), visionAliasSuggestions.map { it.command })
+
+        val eyesBare = SlashCommandRegistry.parse("/eyes", UserLanguage.ENGLISH, now)!!
+        assertEquals("capture_annotated_screen", eyesBare.directTool?.toolName)
+        assertEquals(ActionRiskLevel.SAFE_READ_ONLY, eyesBare.riskLevel)
+        assertTrue(eyesBare.canAutoExecute())
+        assertNull(eyesBare.directTool?.args?.get("prompt"))
+
+        val visionPrompt = SlashCommandRegistry.parse("/vision which button saves this?", UserLanguage.ENGLISH, now)!!
+        assertEquals("capture_annotated_screen", visionPrompt.directTool?.toolName)
+        assertEquals("which button saves this?", visionPrompt.directTool?.args?.get("prompt"))
+        assertTrue(visionPrompt.canAutoExecute())
     }
 }

@@ -162,4 +162,55 @@ class SecondBrainRepositoryTest {
         assertEquals("memory_forget", forg!!.directTool?.toolName)
         assertTrue(forg.canAutoExecute())
     }
+
+    @Test
+    fun swappableEmbedderReindexesEntriesAndStoresFilteredImageNotes() = runBlocking {
+        val encFile = File(tempFolder.root, "second_brain_swap_test.enc")
+        val cipher = JvmAesGcmCipher()
+        val swappable = SwappableEmbeddingProvider(DeterministicHybridEmbedder(256))
+        val repo = SecondBrainRepository(EncryptedMemoryStore(encFile, cipher), embedder = swappable)
+
+        val savedText = repo.remember(
+            text = "Boarding gate C14 opens at 06:15",
+            source = MemorySource.USER_NOTE,
+        )
+        assertTrue(savedText is RememberOutcome.Saved)
+
+        val savedImage = repo.rememberImageNote(
+            caption = "Yellow backpack left near locker 9",
+            imageTag = "locker_photo.jpg",
+        )
+        assertTrue(savedImage is RememberOutcome.Saved)
+        val imageEntry = (savedImage as RememberOutcome.Saved).entry
+        assertEquals(MemorySource.SCREENSHOT_OCR, imageEntry.source)
+        assertEquals("locker_photo.jpg", imageEntry.sourceLabel)
+        assertEquals(256, imageEntry.embedding.size)
+
+        // Privacy filter applies identically to visual captions and image tags
+        assertTrue(repo.rememberImageNote("Screen shows OTP 998123", "screen.jpg") is RememberOutcome.RejectedPrivacy)
+        assertTrue(repo.rememberImageNote("Valid note here", "upi pin 1234") is RememberOutcome.RejectedPrivacy)
+
+        // Swap to a custom 64-dim embedder and verify full persistence on reindexAll()
+        swappable.swapTo(
+            provider = object : MemoryEmbeddingProvider {
+                private val inner = DeterministicHybridEmbedder(64)
+                override val dimensions: Int = 64
+                override fun embed(text: String): FloatArray = inner.embed(text)
+            },
+            label = "Test64d",
+        )
+        val reindexedCount = repo.reindexAll()
+        assertEquals(2, reindexedCount)
+
+        val reloaded = SecondBrainRepository(EncryptedMemoryStore(encFile, cipher), embedder = swappable)
+        val backpackHits = reloaded.recall("Yellow backpack locker")
+        assertTrue(backpackHits.isNotEmpty())
+        assertEquals(64, backpackHits.first().entry.embedding.size)
+
+        swappable.resetToDefault()
+        assertEquals(2, reloaded.reindexAll())
+        val afterResetHits = reloaded.recall("Boarding gate C14")
+        assertTrue(afterResetHits.isNotEmpty())
+        assertEquals(256, afterResetHits.first().entry.embedding.size)
+    }
 }

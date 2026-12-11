@@ -113,9 +113,11 @@ class NeuralOsRouter(
             }
         }
 
-        // Tier 1: Optional Single-Pass Neural Decision Scorer (ML Kit Decisions API / LiteRT prefill).
-        neuralScorer?.scoreIntent(input, language)?.let { scored ->
-            return scored
+        // Tier 1: Optional Single-Pass Neural Decision Scorer (Calibrated embedding / LiteRT prefill).
+        if (!blockedByNegation && !multiStepConjunctionRegex.containsMatchIn(input)) {
+            neuralScorer?.scoreIntent(input, language)?.let { scored ->
+                return scored
+            }
         }
 
         // Tier 2: Fall through to full NPU LiteRT-LM tool-calling conversation with risk tagging.

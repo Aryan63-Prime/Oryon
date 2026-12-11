@@ -173,6 +173,39 @@ class SecondBrainRepository(
         }
     }
 
+    suspend fun rememberImageNote(
+        caption: String,
+        imageTag: String = "",
+        nowMs: Long = System.currentTimeMillis(),
+    ): RememberOutcome {
+        val cleanTag = imageTag.trim().take(80)
+        if (cleanTag.isNotEmpty() && MemoryPrivacyFilter.isContentSensitive(cleanTag)) {
+            return RememberOutcome.RejectedPrivacy(
+                "Rejected sensitive OTP, PIN, CVV, card, or password content.",
+            )
+        }
+        return remember(
+            text = caption,
+            source = MemorySource.SCREENSHOT_OCR,
+            sourceLabel = cleanTag.ifBlank { "Visual Memory" },
+            nowMs = nowMs,
+        )
+    }
+
+    suspend fun reindexAll(): Int {
+        return repoMutex.withLock {
+            ensureHydratedLocked()
+            if (entries.isEmpty()) return@withLock 0
+            for (i in entries.indices) {
+                val entry = entries[i]
+                val rebuilt = embedder.embed(entry.text).toList()
+                entries[i] = entry.copy(embedding = rebuilt)
+            }
+            store.saveEntries(entries.toList())
+            entries.size
+        }
+    }
+
     suspend fun wipeAll() {
         repoMutex.withLock {
             entries.clear()
