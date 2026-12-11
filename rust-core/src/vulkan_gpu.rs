@@ -1,9 +1,240 @@
 use ash::{vk, Entry};
 use crate::quant::WeightMatrix;
+use std::collections::HashMap;
 
 include!(concat!(env!("OUT_DIR"), "/oryon_matvec_spv.rs"));
 
-const MAX_GPU_WEIGHT_CACHE_BYTES: usize = 2 * 1024 * 1024 * 1024;
+pub const DEFAULT_MAX_VRAM_BYTES: usize = 3usize.saturating_mul(1024 * 1024 * 1024);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct WeightCacheKey {
+    pub ptr_addr: usize,
+    pub byte_len: usize,
+    pub quant_tag: u8,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DispatchRoute {
+    GpuF32,
+    GpuQ8_0,
+    GpuQ4_0,
+    CpuNeonParallel,
+}
+
+impl DispatchRoute {
+    pub fn push_format_code(self) -> Option<u32> {
+        match self {
+            Self::GpuF32 => Some(0),
+            Self::GpuQ8_0 => Some(1),
+            Self::GpuQ4_0 => Some(2),
+            Self::CpuNeonParallel => None,
+        }
+    }
+}
+
+pub struct GpuDispatchPolicy;
+
+impl GpuDispatchPolicy {
+    /// Routes F32, packed Q8_0, and packed Q4_0 directly to persistent GPU storage buffers,
+    /// while sending K-quants (Q4_K / Q6_K and mmap variants) straight to ARM64 NEON CPU
+    /// to avoid 7x F32 dequantization heap blowups.
+    pub fn route(matrix: &WeightMatrix) -> DispatchRoute {
+        match matrix {
+            WeightMatrix::F32 { .. } | WeightMatrix::F32Mmap { .. } => DispatchRoute::GpuF32,
+            WeightMatrix::Q8_0 { cols, .. } if *cols > 0 && *cols % 32 == 0 => DispatchRoute::GpuQ8_0,
+            WeightMatrix::Q4_0 { cols, .. } if *cols > 0 && *cols % 32 == 0 => DispatchRoute::GpuQ4_0,
+            _ => DispatchRoute::CpuNeonParallel,
+        }
+    }
+
+    pub fn weight_cache_key(matrix: &WeightMatrix) -> Option<WeightCacheKey> {
+        let rows = matrix.rows();
+        let cols = matrix.cols();
+        if rows == 0 || cols == 0 {
+            return None;
+        }
+        match matrix {
+            WeightMatrix::F32 { data, .. } => {
+                let elems = rows.checked_mul(cols)?;
+                let byte_len = elems.checked_mul(4)?;
+                if data.len() < elems {
+                    return None;
+                }
+                Some(WeightCacheKey {
+                    ptr_addr: data.as_ptr() as usize,
+                    byte_len,
+                    quant_tag: 0,
+                })
+            }
+            WeightMatrix::F32Mmap { mmap, offset, .. } => {
+                let elems = rows.checked_mul(cols)?;
+                let byte_len = elems.checked_mul(4)?;
+                let end = offset.checked_add(byte_len)?;
+                mmap.get(*offset..end)?;
+                Some(WeightCacheKey {
+                    ptr_addr: (mmap.as_ptr() as usize).wrapping_add(*offset),
+                    byte_len,
+                    quant_tag: 0,
+                })
+            }
+            WeightMatrix::Q8_0 { scales, quants, .. } => {
+                let blocks_per_row = cols / 32;
+                let req_quants = rows.checked_mul(cols)?;
+                let req_scales = rows.checked_mul(blocks_per_row)?;
+                if quants.len() < req_quants || scales.len() < req_scales {
+                    return None;
+                }
+                let byte_len = req_quants.checked_add(req_scales.checked_mul(4)?)?;
+                Some(WeightCacheKey {
+                    ptr_addr: quants.as_ptr() as usize,
+                    byte_len,
+                    quant_tag: 1,
+                })
+            }
+            WeightMatrix::Q4_0 { scales, packed, .. } => {
+                let blocks_per_row = cols / 32;
+                let packed_per_row = cols / 2;
+                let req_packed = rows.checked_mul(packed_per_row)?;
+                let req_scales = rows.checked_mul(blocks_per_row)?;
+                if packed.len() < req_packed || scales.len() < req_scales {
+                    return None;
+                }
+                let byte_len = req_packed.checked_add(req_scales.checked_mul(4)?)?;
+                Some(WeightCacheKey {
+                    ptr_addr: packed.as_ptr() as usize,
+                    byte_len,
+                    quant_tag: 2,
+                })
+            }
+            _ => None,
+        }
+    }
+}
+
+struct ResidentEntry<H> {
+    handle: H,
+    vram_bytes: usize,
+    last_used: u64,
+}
+
+/// Deterministic LRU registry tracking device-local resident weight buffers up to `max_vram_bytes`.
+pub struct PersistentBufferRegistry<H> {
+    max_vram_bytes: usize,
+    used_vram_bytes: usize,
+    access_seq: u64,
+    entries: HashMap<WeightCacheKey, ResidentEntry<H>>,
+    pub upload_count: u64,
+    pub hit_count: u64,
+    pub eviction_count: u64,
+}
+
+impl<H> PersistentBufferRegistry<H> {
+    pub fn new(max_vram_bytes: usize) -> Self {
+        Self {
+            max_vram_bytes,
+            used_vram_bytes: 0,
+            access_seq: 0,
+            entries: HashMap::new(),
+            upload_count: 0,
+            hit_count: 0,
+            eviction_count: 0,
+        }
+    }
+
+    pub fn used_vram_bytes(&self) -> usize {
+        self.used_vram_bytes
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn get_or_upload_with<F, D, E>(
+        &mut self,
+        key: WeightCacheKey,
+        vram_bytes: usize,
+        upload: F,
+        mut destroy: D,
+    ) -> Result<&H, E>
+    where
+        F: FnOnce() -> Result<H, E>,
+        D: FnMut(H),
+    {
+        if self.entries.contains_key(&key) {
+            self.access_seq = self.access_seq.saturating_add(1);
+            self.hit_count = self.hit_count.saturating_add(1);
+            let entry = self.entries.get_mut(&key).unwrap();
+            entry.last_used = self.access_seq;
+            return Ok(&self.entries.get(&key).unwrap().handle);
+        }
+
+        while !self.entries.is_empty()
+            && self.used_vram_bytes.saturating_add(vram_bytes) > self.max_vram_bytes
+        {
+            let Some(lru_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_used)
+                .map(|(k, _)| *k)
+            else {
+                break;
+            };
+            if let Some(evicted) = self.entries.remove(&lru_key) {
+                self.used_vram_bytes = self.used_vram_bytes.saturating_sub(evicted.vram_bytes);
+                self.eviction_count = self.eviction_count.saturating_add(1);
+                destroy(evicted.handle);
+            }
+        }
+
+        let handle = upload()?;
+        self.access_seq = self.access_seq.saturating_add(1);
+        self.upload_count = self.upload_count.saturating_add(1);
+        self.used_vram_bytes = self.used_vram_bytes.saturating_add(vram_bytes);
+        self.entries.insert(
+            key,
+            ResidentEntry {
+                handle,
+                vram_bytes,
+                last_used: self.access_seq,
+            },
+        );
+        Ok(&self.entries.get(&key).unwrap().handle)
+    }
+
+    pub fn drain_with<D>(&mut self, mut destroy: D)
+    where
+        D: FnMut(H),
+    {
+        for (_, entry) in self.entries.drain() {
+            destroy(entry.handle);
+        }
+        self.used_vram_bytes = 0;
+    }
+}
+
+pub struct ResidentGpuWeight {
+    w_buf: vk::Buffer,
+    w_mem: vk::DeviceMemory,
+    w_bytes: usize,
+    s_buf: Option<vk::Buffer>,
+    s_mem: Option<vk::DeviceMemory>,
+    s_bytes: usize,
+}
+
+struct ScratchIoBuffers {
+    x_buf: vk::Buffer,
+    x_mem: vk::DeviceMemory,
+    cap_x: usize,
+    y_buf: vk::Buffer,
+    y_mem: vk::DeviceMemory,
+    cap_y: usize,
+    dummy_s_buf: vk::Buffer,
+    dummy_s_mem: vk::DeviceMemory,
+}
 
 pub struct VulkanGpu {
     pub available: bool,
@@ -20,31 +251,17 @@ pub struct VulkanGpu {
     queue: Option<vk::Queue>,
     queue_family: Option<u32>,
     command_pool: Option<vk::CommandPool>,
+    reusable_cmd: Option<vk::CommandBuffer>,
+    fence: Option<vk::Fence>,
     pipeline: Option<vk::Pipeline>,
     pipeline_layout: Option<vk::PipelineLayout>,
     descriptor_set_layout: Option<vk::DescriptorSetLayout>,
     descriptor_pool: Option<vk::DescriptorPool>,
     descriptor_set: Option<vk::DescriptorSet>,
-    buffers: Option<PersistentBuffers>,
-    weight_cache: std::collections::HashMap<usize, Vec<f32>>,
-    weight_cache_bytes: usize,
+    scratch_io: Option<ScratchIoBuffers>,
+    weight_registry: PersistentBufferRegistry<ResidentGpuWeight>,
     // MUST remain the final field so Drop destroys device & instance BEFORE libvulkan.so unloads.
     _entry: Option<Entry>,
-}
-
-struct PersistentBuffers {
-    x: vk::Buffer,
-    w: vk::Buffer,
-    s: vk::Buffer,
-    y: vk::Buffer,
-    memory_x: vk::DeviceMemory,
-    memory_w: vk::DeviceMemory,
-    memory_s: vk::DeviceMemory,
-    memory_y: vk::DeviceMemory,
-    cap_x: usize,
-    cap_w: usize,
-    cap_s: usize,
-    cap_y: usize,
 }
 
 impl Drop for VulkanGpu {
@@ -54,9 +271,15 @@ impl Drop for VulkanGpu {
                 if !self.poisoned {
                     let _ = device.device_wait_idle();
                 }
-                if let Some(b) = self.buffers.take() {
-                    destroy_persistent_buffers(device, b);
+                self.weight_registry
+                    .drain_with(|weight| destroy_resident_weight(device, weight));
+                if let Some(io) = self.scratch_io.take() {
+                    destroy_scratch_io(device, io);
                 }
+                if let Some(fence) = self.fence.take() {
+                    device.destroy_fence(fence, None);
+                }
+                self.reusable_cmd = None;
                 if let Some(pool) = self.command_pool.take() {
                     device.destroy_command_pool(pool, None);
                 }
@@ -85,15 +308,24 @@ impl Drop for VulkanGpu {
     }
 }
 
-unsafe fn destroy_persistent_buffers(device: &ash::Device, b: PersistentBuffers) {
-    device.destroy_buffer(b.x, None);
-    device.free_memory(b.memory_x, None);
-    device.destroy_buffer(b.w, None);
-    device.free_memory(b.memory_w, None);
-    device.destroy_buffer(b.s, None);
-    device.free_memory(b.memory_s, None);
-    device.destroy_buffer(b.y, None);
-    device.free_memory(b.memory_y, None);
+unsafe fn destroy_resident_weight(device: &ash::Device, weight: ResidentGpuWeight) {
+    device.destroy_buffer(weight.w_buf, None);
+    device.free_memory(weight.w_mem, None);
+    if let Some(sb) = weight.s_buf {
+        device.destroy_buffer(sb, None);
+    }
+    if let Some(sm) = weight.s_mem {
+        device.free_memory(sm, None);
+    }
+}
+
+unsafe fn destroy_scratch_io(device: &ash::Device, io: ScratchIoBuffers) {
+    device.destroy_buffer(io.x_buf, None);
+    device.free_memory(io.x_mem, None);
+    device.destroy_buffer(io.y_buf, None);
+    device.free_memory(io.y_mem, None);
+    device.destroy_buffer(io.dummy_s_buf, None);
+    device.free_memory(io.dummy_s_mem, None);
 }
 
 impl VulkanGpu {
@@ -132,7 +364,8 @@ impl VulkanGpu {
         match best {
             Some((device_index, props)) => {
                 let name = String::from_utf8_lossy(
-                    &props.device_name
+                    &props
+                        .device_name
                         .iter()
                         .map(|&b| b as u8)
                         .take_while(|&b| b != 0)
@@ -162,9 +395,18 @@ impl VulkanGpu {
         &self.name
     }
 
+    pub fn cache_stats(&self) -> (u64, u64, u64, usize) {
+        (
+            self.weight_registry.upload_count,
+            self.weight_registry.hit_count,
+            self.weight_registry.eviction_count,
+            self.weight_registry.used_vram_bytes(),
+        )
+    }
+
     pub fn dispatch_matvec(
         &mut self,
-        matrix: &crate::quant::WeightMatrix,
+        matrix: &WeightMatrix,
         input: &[f32],
         output: &mut [f32],
     ) -> bool {
@@ -179,222 +421,147 @@ impl VulkanGpu {
         {
             return false;
         }
-        if !matches!(
-            matrix,
-            crate::quant::WeightMatrix::F32 { .. }
-                | crate::quant::WeightMatrix::F32Mmap { .. }
-                | crate::quant::WeightMatrix::Q4_K { .. }
-                | crate::quant::WeightMatrix::Q6_K { .. }
-                | crate::quant::WeightMatrix::Q4KMmap { .. }
-                | crate::quant::WeightMatrix::Q6KMmap { .. }
-        ) {
+        let route = GpuDispatchPolicy::route(matrix);
+        let Some(format_code) = route.push_format_code() else {
             return false;
-        }
-        self.dispatch_f32(matrix, input, output)
-    }
+        };
+        let Some(key) = GpuDispatchPolicy::weight_cache_key(matrix) else {
+            return false;
+        };
 
-    fn dispatch_f32(
-        &mut self,
-        matrix: &crate::quant::WeightMatrix,
-        input: &[f32],
-        output: &mut [f32],
-    ) -> bool {
         let rows = matrix.rows();
         let cols = matrix.cols();
-        if rows == 0 || cols == 0 || input.len() != cols || output.len() != rows {
-            return false;
-        }
-        let payload_key = matrix as *const WeightMatrix as usize;
-        if !self.weight_cache.contains_key(&payload_key) {
-            let Some(elems) = rows.checked_mul(cols) else { return false; };
-            let Some(payload_bytes) = elems.checked_mul(4) else { return false; };
-            if self.weight_cache_bytes.saturating_add(payload_bytes) > MAX_GPU_WEIGHT_CACHE_BYTES {
-                return false;
-            }
-            let payload = match matrix {
-                WeightMatrix::F32 { data, .. } => {
-                    if data.len() < elems {
-                        return false;
-                    }
-                    data[..elems].to_vec()
-                }
-                WeightMatrix::F32Mmap {
-                    mmap,
-                    offset,
-                    cols: mmap_cols,
-                    ..
-                } => {
-                    let mmap_cols = *mmap_cols;
-                    let Some(row_bytes) = mmap_cols.checked_mul(4) else { return false; };
-                    let Some(end) = rows
-                        .checked_mul(row_bytes)
-                        .and_then(|b| offset.checked_add(b))
-                    else {
-                        return false;
-                    };
-                    if mmap.get(*offset..end).is_none() {
-                        return false;
-                    }
-                    let mut data = vec![0.0f32; elems];
-                    for r in 0..rows {
-                        let start = *offset + r * row_bytes;
-                        let slice = &mmap[start..start + row_bytes];
-                        for i in 0..mmap_cols {
-                            data[r * mmap_cols + i] =
-                                f32::from_le_bytes(slice[i * 4..i * 4 + 4].try_into().unwrap());
-                        }
-                    }
-                    data
-                }
-                WeightMatrix::Q4KMmap { .. }
-                | WeightMatrix::Q6KMmap { .. }
-                | WeightMatrix::Q4_K { .. }
-                | WeightMatrix::Q6_K { .. } => {
-                    let mut row = vec![0.0f32; cols];
-                    let mut data = vec![0.0f32; elems];
-                    for r in 0..rows {
-                        matrix.dequantize_row(r, &mut row);
-                        data[r * cols..(r + 1) * cols].copy_from_slice(&row);
-                    }
-                    data
-                }
-                _ => return false,
-            };
-            self.weight_cache_bytes = self.weight_cache_bytes.saturating_add(payload_bytes);
-            self.weight_cache.insert(payload_key, payload);
-        }
-
-        let Some(data) = self.weight_cache.get(&payload_key) else {
+        let Some(x_bytes) = input.len().checked_mul(4) else {
             return false;
         };
-        let Some(x_bytes) = input.len().checked_mul(4) else { return false; };
-        let Some(w_bytes) = data.len().checked_mul(4) else { return false; };
-        let Some(y_bytes) = output.len().checked_mul(4) else { return false; };
-        let s_bytes = 64usize;
-
+        let Some(y_bytes) = output.len().checked_mul(4) else {
+            return false;
+        };
         let max_buf_range = self.max_storage_buffer_range.min(self.max_memory_allocation_size);
-        let max_req = x_bytes.max(w_bytes).max(y_bytes).max(s_bytes).max(64).next_multiple_of(64) as u64;
         let dispatch_groups_x = ((rows as u32).saturating_add(63)) / 64;
-        if max_req > max_buf_range || dispatch_groups_x > self.max_workgroup_count_x {
+        if (x_bytes.max(y_bytes).max(64).next_multiple_of(64) as u64) > max_buf_range
+            || dispatch_groups_x > self.max_workgroup_count_x
+        {
             return false;
         }
 
-        let device = match self.device.as_ref() {
-            Some(d) => d,
-            None => return false,
-        };
-        let physical = match self.physical {
-            Some(p) => p,
-            None => return false,
-        };
-        let pool = match self.command_pool {
-            Some(p) => p,
-            None => return false,
-        };
-        let set = match self.descriptor_set {
-            Some(s) => s,
-            None => return false,
-        };
-        let pipeline = match self.pipeline {
-            Some(p) => p,
-            None => return false,
-        };
-        let layout = match self.pipeline_layout {
-            Some(l) => l,
-            None => return false,
+        let (
+            Some(instance),
+            Some(device),
+            Some(physical),
+            Some(queue),
+            Some(cmd),
+            Some(fence),
+            Some(set),
+            Some(pipeline),
+            Some(layout),
+        ) = (
+            self.instance.as_ref(),
+            self.device.as_ref(),
+            self.physical,
+            self.queue,
+            self.reusable_cmd,
+            self.fence,
+            self.descriptor_set,
+            self.pipeline,
+            self.pipeline_layout,
+        ) else {
+            return false;
         };
 
-        let needs_alloc = match self.buffers.as_ref() {
+        // Ensure scratch I/O buffers (`x_buf`, `y_buf`, `dummy_s_buf`) fit current vectors.
+        let need_io_alloc = match self.scratch_io.as_ref() {
             None => true,
-            Some(b) => {
-                b.cap_x < x_bytes || b.cap_w < w_bytes || b.cap_s < s_bytes || b.cap_y < y_bytes
-            }
+            Some(io) => io.cap_x < x_bytes || io.cap_y < y_bytes,
         };
-        if needs_alloc {
-            let instance = match self.instance.as_ref() {
-                Some(i) => i,
-                None => return false,
-            };
+        if need_io_alloc {
             let new_x = self
-                .buffers
+                .scratch_io
                 .as_ref()
-                .map(|b| b.cap_x.max(x_bytes))
+                .map(|io| io.cap_x.max(x_bytes))
                 .unwrap_or(x_bytes);
-            let new_w = self
-                .buffers
-                .as_ref()
-                .map(|b| b.cap_w.max(w_bytes))
-                .unwrap_or(w_bytes);
             let new_y = self
-                .buffers
+                .scratch_io
                 .as_ref()
-                .map(|b| b.cap_y.max(y_bytes))
+                .map(|io| io.cap_y.max(y_bytes))
                 .unwrap_or(y_bytes);
-            if let Some(old) = self.buffers.take() {
+            if let Some(old_io) = self.scratch_io.take() {
                 unsafe {
                     let _ = device.device_wait_idle();
-                    destroy_persistent_buffers(device, old);
+                    destroy_scratch_io(device, old_io);
                 }
             }
-            if let Ok(b) = allocate_persistent(
-                instance,
-                device,
-                physical,
-                new_x,
-                new_w,
-                s_bytes,
-                new_y,
-                self.max_memory_allocation_size,
-            ) {
-                self.buffers = Some(b);
-            } else {
-                return false;
+            match allocate_scratch_io(instance, device, physical, new_x, new_y, self.max_memory_allocation_size) {
+                Ok(io) => self.scratch_io = Some(io),
+                Err(_) => return false,
             }
         }
-        let buffers = match self.buffers.as_ref() {
-            Some(b) => b,
-            None => return false,
+        let Some(io) = self.scratch_io.as_ref() else {
+            return false;
+        };
+
+        // Resolve or upload weight buffers ONCE into persistent GPU storage memory.
+        let max_alloc_sz = self.max_memory_allocation_size;
+        let resident_res = self.weight_registry.get_or_upload_with(
+            key,
+            key.byte_len,
+            || {
+                upload_weight_to_gpu(
+                    instance,
+                    device,
+                    physical,
+                    queue,
+                    cmd,
+                    fence,
+                    matrix,
+                    max_buf_range,
+                    max_alloc_sz,
+                )
+            },
+            |evicted| unsafe {
+                let _ = device.device_wait_idle();
+                destroy_resident_weight(device, evicted);
+            },
+        );
+        let Ok(weight) = resident_res else {
+            return false;
         };
 
         unsafe {
             let Ok(x_ptr) = device.map_memory(
-                buffers.memory_x,
+                io.x_mem,
                 0,
                 x_bytes as u64,
                 vk::MemoryMapFlags::empty(),
             ) else {
                 return false;
             };
+            // SAFETY: `x_mem` was allocated for at least `x_bytes` (`input.len() * 4`) bytes of f32.
             std::ptr::copy_nonoverlapping(input.as_ptr(), x_ptr.cast(), input.len());
-            device.unmap_memory(buffers.memory_x);
+            device.unmap_memory(io.x_mem);
 
-            let Ok(w_ptr) = device.map_memory(
-                buffers.memory_w,
-                0,
-                w_bytes as u64,
-                vk::MemoryMapFlags::empty(),
-            ) else {
-                return false;
+            let (s_buf_handle, s_range) = match weight.s_buf {
+                Some(sb) if weight.s_bytes > 0 => (sb, weight.s_bytes.max(64).next_multiple_of(64) as u64),
+                _ => (io.dummy_s_buf, 64u64),
             };
-            std::ptr::copy_nonoverlapping(data.as_ptr(), w_ptr.cast(), data.len());
-            device.unmap_memory(buffers.memory_w);
+            let w_range = weight.w_bytes.max(64).next_multiple_of(64) as u64;
 
             let x_info = vk::DescriptorBufferInfo::default()
-                .buffer(buffers.x)
+                .buffer(io.x_buf)
                 .offset(0)
-                .range(x_bytes as u64);
+                .range(x_bytes.max(64).next_multiple_of(64) as u64);
             let w_info = vk::DescriptorBufferInfo::default()
-                .buffer(buffers.w)
+                .buffer(weight.w_buf)
                 .offset(0)
-                .range(w_bytes as u64);
+                .range(w_range);
             let s_info = vk::DescriptorBufferInfo::default()
-                .buffer(buffers.s)
+                .buffer(s_buf_handle)
                 .offset(0)
-                .range(4);
+                .range(s_range);
             let y_info = vk::DescriptorBufferInfo::default()
-                .buffer(buffers.y)
+                .buffer(io.y_buf)
                 .offset(0)
-                .range(y_bytes as u64);
+                .range(y_bytes.max(64).next_multiple_of(64) as u64);
             let desc_writes = [
                 vk::WriteDescriptorSet::default()
                     .dst_set(set)
@@ -419,78 +586,69 @@ impl VulkanGpu {
             ];
             device.update_descriptor_sets(&desc_writes, &[]);
 
-            let command_info = vk::CommandBufferAllocateInfo::default()
-                .command_pool(pool)
-                .level(vk::CommandBufferLevel::PRIMARY)
-                .command_buffer_count(1);
-            let command = match device.allocate_command_buffers(&command_info) {
-                Ok(c) => c[0],
-                Err(_) => return false,
-            };
-            let cleanup_cmd = |dev: &ash::Device, cmd: vk::CommandBuffer| {
-                let _ = dev.free_command_buffers(pool, std::slice::from_ref(&cmd));
-            };
-
-            let begin = vk::CommandBufferBeginInfo::default();
-            if device.begin_command_buffer(command, &begin).is_err() {
-                cleanup_cmd(device, command);
+            if device
+                .reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty())
+                .is_err()
+            {
                 return false;
             }
-            device.cmd_bind_pipeline(command, vk::PipelineBindPoint::COMPUTE, pipeline);
+            let begin = vk::CommandBufferBeginInfo::default()
+                .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
+            if device.begin_command_buffer(cmd, &begin).is_err() {
+                return false;
+            }
+            device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, pipeline);
             device.cmd_bind_descriptor_sets(
-                command,
+                cmd,
                 vk::PipelineBindPoint::COMPUTE,
                 layout,
                 0,
                 std::slice::from_ref(&set),
                 &[],
             );
-            let push = [rows as u32, cols as u32, 0u32];
+            let push = [rows as u32, cols as u32, format_code];
+            // SAFETY: `[u32; 3]` is tightly packed 12 bytes matching PushConstantRange size 12.
             let push_bytes = std::slice::from_raw_parts(push.as_ptr().cast::<u8>(), push.len() * 4);
-            device.cmd_push_constants(
-                command,
-                layout,
-                vk::ShaderStageFlags::COMPUTE,
-                0,
-                push_bytes,
-            );
-            device.cmd_dispatch(command, ((rows as u32) + 63) / 64, 1, 1);
-            if device.end_command_buffer(command).is_err() {
-                cleanup_cmd(device, command);
+            device.cmd_push_constants(cmd, layout, vk::ShaderStageFlags::COMPUTE, 0, push_bytes);
+            device.cmd_dispatch(cmd, dispatch_groups_x, 1, 1);
+            if device.end_command_buffer(cmd).is_err() {
                 return false;
             }
-            let submit = vk::SubmitInfo::default().command_buffers(std::slice::from_ref(&command));
-            let Some(queue) = self.queue else {
-                cleanup_cmd(device, command);
-                return false;
-            };
+
+            let submit = vk::SubmitInfo::default().command_buffers(std::slice::from_ref(&cmd));
             if device
-                .queue_submit(queue, std::slice::from_ref(&submit), vk::Fence::null())
+                .queue_submit(queue, std::slice::from_ref(&submit), fence)
                 .is_err()
             {
-                cleanup_cmd(device, command);
                 return false;
             }
-            if device.queue_wait_idle(queue).is_err() {
-                // Command buffer may still be in-flight on the GPU; do NOT free it here.
-                // Poison the Vulkan backend so all subsequent operations fall back cleanly to CPU.
+            if device
+                .wait_for_fences(std::slice::from_ref(&fence), true, u64::MAX)
+                .is_err()
+            {
                 self.poisoned = true;
                 self.available = false;
                 self.pipeline_ready = false;
                 return false;
             }
-            cleanup_cmd(device, command);
+            if device.reset_fences(std::slice::from_ref(&fence)).is_err() {
+                self.poisoned = true;
+                self.available = false;
+                self.pipeline_ready = false;
+                return false;
+            }
 
             let Ok(y_ptr) = device.map_memory(
-                buffers.memory_y,
+                io.y_mem,
                 0,
                 y_bytes as u64,
                 vk::MemoryMapFlags::empty(),
             ) else {
                 return false;
             };
+            // SAFETY: `y_mem` holds `output.len()` f32 results written by the completed compute shader.
             std::ptr::copy_nonoverlapping(y_ptr.cast::<f32>(), output.as_mut_ptr(), output.len());
-            device.unmap_memory(buffers.memory_y);
+            device.unmap_memory(io.y_mem);
         }
         true
     }
@@ -512,14 +670,15 @@ fn unavailable(reason: &str) -> VulkanGpu {
         queue: None,
         queue_family: None,
         command_pool: None,
+        reusable_cmd: None,
+        fence: None,
         pipeline: None,
         pipeline_layout: None,
         descriptor_set_layout: None,
         descriptor_pool: None,
         descriptor_set: None,
-        buffers: None,
-        weight_cache: std::collections::HashMap::new(),
-        weight_cache_bytes: 0,
+        scratch_io: None,
+        weight_registry: PersistentBufferRegistry::new(DEFAULT_MAX_VRAM_BYTES),
         _entry: None,
     }
 }
@@ -547,7 +706,8 @@ fn init_compute(
     let queue_info = vk::DeviceQueueCreateInfo::default()
         .queue_family_index(queue_family)
         .queue_priorities(&priorities);
-    let device_info = vk::DeviceCreateInfo::default().queue_create_infos(std::slice::from_ref(&queue_info));
+    let device_info =
+        vk::DeviceCreateInfo::default().queue_create_infos(std::slice::from_ref(&queue_info));
     let device = match unsafe { instance.create_device(physical, &device_info, None) } {
         Ok(device) => device,
         Err(_) => {
@@ -560,7 +720,7 @@ fn init_compute(
 
     let max_storage_buffer_range = (props.limits.max_storage_buffer_range as u64).max(64);
     let max_workgroup_count_x = props.limits.max_compute_work_group_count[0];
-    let max_memory_allocation_size = (MAX_GPU_WEIGHT_CACHE_BYTES as u64).min(max_storage_buffer_range);
+    let max_memory_allocation_size = (DEFAULT_MAX_VRAM_BYTES as u64).min(max_storage_buffer_range);
 
     let mut gpu = VulkanGpu {
         available: false,
@@ -577,14 +737,15 @@ fn init_compute(
         queue: Some(queue),
         queue_family: Some(queue_family),
         command_pool: None,
+        reusable_cmd: None,
+        fence: None,
         pipeline: None,
         pipeline_layout: None,
         descriptor_set_layout: None,
         descriptor_pool: None,
         descriptor_set: None,
-        buffers: None,
-        weight_cache: std::collections::HashMap::new(),
-        weight_cache_bytes: 0,
+        scratch_io: None,
+        weight_registry: PersistentBufferRegistry::new(DEFAULT_MAX_VRAM_BYTES),
         _entry: Some(entry),
     };
     if init_pipeline(&mut gpu).is_ok() {
@@ -662,7 +823,11 @@ fn init_pipeline(gpu: &mut VulkanGpu) -> Result<(), vk::Result> {
         .stage(stage)
         .layout(pipeline_layout);
     let pipeline = match unsafe {
-        device.create_compute_pipelines(vk::PipelineCache::null(), std::slice::from_ref(&compute), None)
+        device.create_compute_pipelines(
+            vk::PipelineCache::null(),
+            std::slice::from_ref(&compute),
+            None,
+        )
     } {
         Ok(pipes) => {
             unsafe { device.destroy_shader_module(module, None) };
@@ -728,19 +893,73 @@ fn init_pipeline(gpu: &mut VulkanGpu) -> Result<(), vk::Result> {
         }
     };
 
+    let cmd_alloc = vk::CommandBufferAllocateInfo::default()
+        .command_pool(command_pool)
+        .level(vk::CommandBufferLevel::PRIMARY)
+        .command_buffer_count(1);
+    let reusable_cmd = match unsafe { device.allocate_command_buffers(&cmd_alloc) } {
+        Ok(cmds) => cmds[0],
+        Err(e) => {
+            unsafe {
+                device.destroy_command_pool(command_pool, None);
+                device.destroy_descriptor_pool(descriptor_pool, None);
+                device.destroy_pipeline(pipeline, None);
+                device.destroy_pipeline_layout(pipeline_layout, None);
+                device.destroy_descriptor_set_layout(set_layout, None);
+            }
+            return Err(e);
+        }
+    };
+
+    let fence_info = vk::FenceCreateInfo::default();
+    let fence = match unsafe { device.create_fence(&fence_info, None) } {
+        Ok(f) => f,
+        Err(e) => {
+            unsafe {
+                device.destroy_command_pool(command_pool, None);
+                device.destroy_descriptor_pool(descriptor_pool, None);
+                device.destroy_pipeline(pipeline, None);
+                device.destroy_pipeline_layout(pipeline_layout, None);
+                device.destroy_descriptor_set_layout(set_layout, None);
+            }
+            return Err(e);
+        }
+    };
+
     gpu.pipeline = Some(pipeline);
     gpu.pipeline_layout = Some(pipeline_layout);
     gpu.descriptor_set_layout = Some(set_layout);
     gpu.descriptor_pool = Some(descriptor_pool);
     gpu.descriptor_set = Some(descriptor_set);
     gpu.command_pool = Some(command_pool);
+    gpu.reusable_cmd = Some(reusable_cmd);
+    gpu.fence = Some(fence);
     Ok(())
 }
 
-fn allocate_bound_buffer(
+fn find_memory_type(
+    props: &vk::PhysicalDeviceMemoryProperties,
+    type_bits: u32,
+    required_flags: vk::MemoryPropertyFlags,
+) -> Option<u32> {
+    let type_count = (props.memory_type_count as usize)
+        .min(props.memory_types.len())
+        .min(32);
+    props.memory_types[..type_count]
+        .iter()
+        .enumerate()
+        .find(|(index, t)| {
+            (type_bits & (1u32 << *index)) != 0 && t.property_flags.contains(required_flags)
+        })
+        .map(|(index, _)| index as u32)
+}
+
+fn allocate_bound_buffer_with_flags(
     device: &ash::Device,
     props: &vk::PhysicalDeviceMemoryProperties,
     size_bytes: usize,
+    usage: vk::BufferUsageFlags,
+    preferred_flags: vk::MemoryPropertyFlags,
     max_memory_allocation_size: u64,
 ) -> Result<(vk::Buffer, vk::DeviceMemory), vk::Result> {
     let aligned_size = size_bytes.max(64).next_multiple_of(64) as u64;
@@ -749,7 +968,7 @@ fn allocate_bound_buffer(
     }
     let create = vk::BufferCreateInfo::default()
         .size(aligned_size)
-        .usage(vk::BufferUsageFlags::STORAGE_BUFFER)
+        .usage(usage)
         .sharing_mode(vk::SharingMode::EXCLUSIVE);
     let buf = unsafe { device.create_buffer(&create, None)? };
     let req = unsafe { device.get_buffer_memory_requirements(buf) };
@@ -757,19 +976,7 @@ fn allocate_bound_buffer(
         unsafe { device.destroy_buffer(buf, None) };
         return Err(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY);
     }
-    let type_count = (props.memory_type_count as usize)
-        .min(props.memory_types.len())
-        .min(32);
-    let Some(memory_type) = props.memory_types[..type_count]
-        .iter()
-        .enumerate()
-        .find(|(index, t)| {
-            (req.memory_type_bits & (1u32 << *index)) != 0
-                && t.property_flags.contains(vk::MemoryPropertyFlags::HOST_COHERENT)
-                && t.property_flags.contains(vk::MemoryPropertyFlags::HOST_VISIBLE)
-        })
-        .map(|(index, _)| index as u32)
-    else {
+    let Some(memory_type) = find_memory_type(props, req.memory_type_bits, preferred_flags) else {
         unsafe { device.destroy_buffer(buf, None) };
         return Err(vk::Result::ERROR_INITIALIZATION_FAILED);
     };
@@ -793,78 +1000,450 @@ fn allocate_bound_buffer(
     Ok((buf, mem))
 }
 
-fn allocate_persistent(
+fn allocate_scratch_io(
     instance: &ash::Instance,
     device: &ash::Device,
     physical: vk::PhysicalDevice,
     cap_x: usize,
-    cap_w: usize,
-    cap_s: usize,
     cap_y: usize,
     max_memory_allocation_size: u64,
-) -> Result<PersistentBuffers, vk::Result> {
+) -> Result<ScratchIoBuffers, vk::Result> {
     let props = unsafe { instance.get_physical_device_memory_properties(physical) };
     let cap_x = cap_x.max(64).next_multiple_of(64);
-    let cap_w = cap_w.max(64).next_multiple_of(64);
-    let cap_s = cap_s.max(64).next_multiple_of(64);
     let cap_y = cap_y.max(64).next_multiple_of(64);
+    let host_flags = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
 
-    let (x, memory_x) = allocate_bound_buffer(device, &props, cap_x, max_memory_allocation_size)?;
-    let (w, memory_w) = match allocate_bound_buffer(device, &props, cap_w, max_memory_allocation_size) {
+    let (x_buf, x_mem) = allocate_bound_buffer_with_flags(
+        device,
+        &props,
+        cap_x,
+        vk::BufferUsageFlags::STORAGE_BUFFER,
+        host_flags,
+        max_memory_allocation_size,
+    )?;
+    let (y_buf, y_mem) = match allocate_bound_buffer_with_flags(
+        device,
+        &props,
+        cap_y,
+        vk::BufferUsageFlags::STORAGE_BUFFER,
+        host_flags,
+        max_memory_allocation_size,
+    ) {
         Ok(v) => v,
         Err(e) => {
             unsafe {
-                device.destroy_buffer(x, None);
-                device.free_memory(memory_x, None);
+                device.destroy_buffer(x_buf, None);
+                device.free_memory(x_mem, None);
             }
             return Err(e);
         }
     };
-    let (s, memory_s) = match allocate_bound_buffer(device, &props, cap_s, max_memory_allocation_size) {
+    let (dummy_s_buf, dummy_s_mem) = match allocate_bound_buffer_with_flags(
+        device,
+        &props,
+        64,
+        vk::BufferUsageFlags::STORAGE_BUFFER,
+        host_flags,
+        max_memory_allocation_size,
+    ) {
         Ok(v) => v,
         Err(e) => {
             unsafe {
-                device.destroy_buffer(x, None);
-                device.free_memory(memory_x, None);
-                device.destroy_buffer(w, None);
-                device.free_memory(memory_w, None);
+                device.destroy_buffer(x_buf, None);
+                device.free_memory(x_mem, None);
+                device.destroy_buffer(y_buf, None);
+                device.free_memory(y_mem, None);
             }
             return Err(e);
         }
     };
-    let (y, memory_y) = match allocate_bound_buffer(device, &props, cap_y, max_memory_allocation_size) {
-        Ok(v) => v,
-        Err(e) => {
-            unsafe {
-                device.destroy_buffer(x, None);
-                device.free_memory(memory_x, None);
-                device.destroy_buffer(w, None);
-                device.free_memory(memory_w, None);
-                device.destroy_buffer(s, None);
-                device.free_memory(memory_s, None);
-            }
-            return Err(e);
-        }
-    };
-    // Zero-initialize backing memory for s (binding 2) so no stale device memory is read.
     unsafe {
-        if let Ok(s_ptr) = device.map_memory(memory_s, 0, cap_s as u64, vk::MemoryMapFlags::empty()) {
-            std::ptr::write_bytes(s_ptr.cast::<u8>(), 0, cap_s);
-            device.unmap_memory(memory_s);
+        if let Ok(ptr) = device.map_memory(dummy_s_mem, 0, 64, vk::MemoryMapFlags::empty()) {
+            std::ptr::write_bytes(ptr.cast::<u8>(), 0, 64);
+            device.unmap_memory(dummy_s_mem);
         }
     }
-    Ok(PersistentBuffers {
-        x,
-        w,
-        s,
-        y,
-        memory_x,
-        memory_w,
-        memory_s,
-        memory_y,
+    Ok(ScratchIoBuffers {
+        x_buf,
+        x_mem,
         cap_x,
-        cap_w,
-        cap_s,
+        y_buf,
+        y_mem,
         cap_y,
+        dummy_s_buf,
+        dummy_s_mem,
     })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn upload_resident_slice(
+    instance: &ash::Instance,
+    device: &ash::Device,
+    physical: vk::PhysicalDevice,
+    queue: vk::Queue,
+    cmd: vk::CommandBuffer,
+    fence: vk::Fence,
+    payload: &[u8],
+    max_memory_allocation_size: u64,
+) -> Result<(vk::Buffer, vk::DeviceMemory), vk::Result> {
+    let props = unsafe { instance.get_physical_device_memory_properties(physical) };
+    let aligned_size = payload.len().max(64).next_multiple_of(64);
+    let uma_flags = vk::MemoryPropertyFlags::DEVICE_LOCAL
+        | vk::MemoryPropertyFlags::HOST_VISIBLE
+        | vk::MemoryPropertyFlags::HOST_COHERENT;
+
+    // Fast path for Adreno 830 UMA: directly write into DEVICE_LOCAL | HOST_VISIBLE memory once.
+    if let Ok((buf, mem)) = allocate_bound_buffer_with_flags(
+        device,
+        &props,
+        aligned_size,
+        vk::BufferUsageFlags::STORAGE_BUFFER,
+        uma_flags,
+        max_memory_allocation_size,
+    ) {
+        unsafe {
+            match device.map_memory(mem, 0, aligned_size as u64, vk::MemoryMapFlags::empty()) {
+                Ok(ptr) => {
+                    if aligned_size > payload.len() {
+                        std::ptr::write_bytes(ptr.cast::<u8>(), 0, aligned_size);
+                    }
+                    std::ptr::copy_nonoverlapping(payload.as_ptr(), ptr.cast::<u8>(), payload.len());
+                    device.unmap_memory(mem);
+                    return Ok((buf, mem));
+                }
+                Err(e) => {
+                    device.destroy_buffer(buf, None);
+                    device.free_memory(mem, None);
+                    return Err(e);
+                }
+            }
+        }
+    }
+
+    // Staging fallback for discrete GPUs with non-host-visible DEVICE_LOCAL VRAM.
+    let host_flags = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+    let staging = allocate_bound_buffer_with_flags(
+        device,
+        &props,
+        aligned_size,
+        vk::BufferUsageFlags::TRANSFER_SRC,
+        host_flags,
+        max_memory_allocation_size,
+    );
+    let dst = allocate_bound_buffer_with_flags(
+        device,
+        &props,
+        aligned_size,
+        vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST,
+        vk::MemoryPropertyFlags::DEVICE_LOCAL,
+        max_memory_allocation_size,
+    );
+    if let (Ok((stg_buf, stg_mem)), Ok((dst_buf, dst_mem))) = (staging, dst) {
+        let copy_ok = unsafe {
+            let map_res = device.map_memory(stg_mem, 0, aligned_size as u64, vk::MemoryMapFlags::empty());
+            if let Ok(ptr) = map_res {
+                if aligned_size > payload.len() {
+                    std::ptr::write_bytes(ptr.cast::<u8>(), 0, aligned_size);
+                }
+                std::ptr::copy_nonoverlapping(payload.as_ptr(), ptr.cast::<u8>(), payload.len());
+                device.unmap_memory(stg_mem);
+
+                let region = vk::BufferCopy::default().size(aligned_size as u64);
+                let _ = device.reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty());
+                let begin = vk::CommandBufferBeginInfo::default()
+                    .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
+                let ok = device.begin_command_buffer(cmd, &begin).is_ok() && {
+                    device.cmd_copy_buffer(cmd, stg_buf, dst_buf, std::slice::from_ref(&region));
+                    device.end_command_buffer(cmd).is_ok()
+                        && device
+                            .queue_submit(
+                                queue,
+                                std::slice::from_ref(
+                                    &vk::SubmitInfo::default()
+                                        .command_buffers(std::slice::from_ref(&cmd)),
+                                ),
+                                fence,
+                            )
+                            .is_ok()
+                        && device
+                            .wait_for_fences(std::slice::from_ref(&fence), true, u64::MAX)
+                            .is_ok()
+                        && device.reset_fences(std::slice::from_ref(&fence)).is_ok()
+                };
+                ok
+            } else {
+                false
+            }
+        };
+        unsafe {
+            device.destroy_buffer(stg_buf, None);
+            device.free_memory(stg_mem, None);
+        }
+        if copy_ok {
+            return Ok((dst_buf, dst_mem));
+        }
+        unsafe {
+            device.destroy_buffer(dst_buf, None);
+            device.free_memory(dst_mem, None);
+        }
+    } else {
+        if let Ok((b, m)) = staging {
+            unsafe {
+                device.destroy_buffer(b, None);
+                device.free_memory(m, None);
+            }
+        }
+        if let Ok((b, m)) = dst {
+            unsafe {
+                device.destroy_buffer(b, None);
+                device.free_memory(m, None);
+            }
+        }
+    }
+
+    // Final generic HOST_VISIBLE fallback.
+    let (buf, mem) = allocate_bound_buffer_with_flags(
+        device,
+        &props,
+        aligned_size,
+        vk::BufferUsageFlags::STORAGE_BUFFER,
+        host_flags,
+        max_memory_allocation_size,
+    )?;
+    unsafe {
+        match device.map_memory(mem, 0, aligned_size as u64, vk::MemoryMapFlags::empty()) {
+            Ok(ptr) => {
+                if aligned_size > payload.len() {
+                    std::ptr::write_bytes(ptr.cast::<u8>(), 0, aligned_size);
+                }
+                std::ptr::copy_nonoverlapping(payload.as_ptr(), ptr.cast::<u8>(), payload.len());
+                device.unmap_memory(mem);
+                Ok((buf, mem))
+            }
+            Err(e) => {
+                device.destroy_buffer(buf, None);
+                device.free_memory(mem, None);
+                Err(e)
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn upload_weight_to_gpu(
+    instance: &ash::Instance,
+    device: &ash::Device,
+    physical: vk::PhysicalDevice,
+    queue: vk::Queue,
+    cmd: vk::CommandBuffer,
+    fence: vk::Fence,
+    matrix: &WeightMatrix,
+    max_buf_range: u64,
+    max_memory_allocation_size: u64,
+) -> Result<ResidentGpuWeight, vk::Result> {
+    let rows = matrix.rows();
+    let cols = matrix.cols();
+    let limit = max_buf_range.min(max_memory_allocation_size);
+
+    match matrix {
+        WeightMatrix::F32 { data, .. } => {
+            let elems = rows.checked_mul(cols).ok_or(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY)?;
+            let w_bytes = elems.checked_mul(4).ok_or(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY)?;
+            if data.len() < elems || (w_bytes as u64) > limit {
+                return Err(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY);
+            }
+            // SAFETY: `data[..elems]` is a contiguous slice of `elems` initialized `f32` values (`elems * 4` bytes).
+            let raw = unsafe { std::slice::from_raw_parts(data.as_ptr().cast::<u8>(), w_bytes) };
+            let (w_buf, w_mem) = upload_resident_slice(
+                instance, device, physical, queue, cmd, fence, raw, max_memory_allocation_size,
+            )?;
+            Ok(ResidentGpuWeight {
+                w_buf,
+                w_mem,
+                w_bytes,
+                s_buf: None,
+                s_mem: None,
+                s_bytes: 0,
+            })
+        }
+        WeightMatrix::F32Mmap { mmap, offset, .. } => {
+            let elems = rows.checked_mul(cols).ok_or(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY)?;
+            let w_bytes = elems.checked_mul(4).ok_or(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY)?;
+            let end = offset.checked_add(w_bytes).ok_or(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY)?;
+            let slice = mmap.get(*offset..end).ok_or(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY)?;
+            if (w_bytes as u64) > limit {
+                return Err(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY);
+            }
+            let (w_buf, w_mem) = upload_resident_slice(
+                instance, device, physical, queue, cmd, fence, slice, max_memory_allocation_size,
+            )?;
+            Ok(ResidentGpuWeight {
+                w_buf,
+                w_mem,
+                w_bytes,
+                s_buf: None,
+                s_mem: None,
+                s_bytes: 0,
+            })
+        }
+        WeightMatrix::Q8_0 { scales, quants, .. } => {
+            let blocks_per_row = cols / 32;
+            let w_bytes = rows.checked_mul(cols).ok_or(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY)?;
+            let s_elems = rows
+                .checked_mul(blocks_per_row)
+                .ok_or(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY)?;
+            let s_bytes = s_elems.checked_mul(4).ok_or(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY)?;
+            if quants.len() < w_bytes || scales.len() < s_elems || (w_bytes.max(s_bytes) as u64) > limit {
+                return Err(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY);
+            }
+            // SAFETY: `quants` and `scales` contain at least `w_bytes` and `s_elems * 4` valid bytes.
+            let w_raw = unsafe { std::slice::from_raw_parts(quants.as_ptr().cast::<u8>(), w_bytes) };
+            let s_raw = unsafe { std::slice::from_raw_parts(scales.as_ptr().cast::<u8>(), s_bytes) };
+            let (w_buf, w_mem) = upload_resident_slice(
+                instance, device, physical, queue, cmd, fence, w_raw, max_memory_allocation_size,
+            )?;
+            let (s_buf, s_mem) = match upload_resident_slice(
+                instance, device, physical, queue, cmd, fence, s_raw, max_memory_allocation_size,
+            ) {
+                Ok(v) => v,
+                Err(e) => {
+                    unsafe {
+                        device.destroy_buffer(w_buf, None);
+                        device.free_memory(w_mem, None);
+                    }
+                    return Err(e);
+                }
+            };
+            Ok(ResidentGpuWeight {
+                w_buf,
+                w_mem,
+                w_bytes,
+                s_buf: Some(s_buf),
+                s_mem: Some(s_mem),
+                s_bytes,
+            })
+        }
+        WeightMatrix::Q4_0 { scales, packed, .. } => {
+            let blocks_per_row = cols / 32;
+            let packed_per_row = cols / 2;
+            let w_bytes = rows
+                .checked_mul(packed_per_row)
+                .ok_or(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY)?;
+            let s_elems = rows
+                .checked_mul(blocks_per_row)
+                .ok_or(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY)?;
+            let s_bytes = s_elems.checked_mul(4).ok_or(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY)?;
+            if packed.len() < w_bytes || scales.len() < s_elems || (w_bytes.max(s_bytes) as u64) > limit {
+                return Err(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY);
+            }
+            // SAFETY: `packed` has `w_bytes` initialized `u8`s and `scales` has `s_elems` initialized `f32`s.
+            let w_raw = &packed[..w_bytes];
+            let s_raw = unsafe { std::slice::from_raw_parts(scales.as_ptr().cast::<u8>(), s_bytes) };
+            let (w_buf, w_mem) = upload_resident_slice(
+                instance, device, physical, queue, cmd, fence, w_raw, max_memory_allocation_size,
+            )?;
+            let (s_buf, s_mem) = match upload_resident_slice(
+                instance, device, physical, queue, cmd, fence, s_raw, max_memory_allocation_size,
+            ) {
+                Ok(v) => v,
+                Err(e) => {
+                    unsafe {
+                        device.destroy_buffer(w_buf, None);
+                        device.free_memory(w_mem, None);
+                    }
+                    return Err(e);
+                }
+            };
+            Ok(ResidentGpuWeight {
+                w_buf,
+                w_mem,
+                w_bytes,
+                s_buf: Some(s_buf),
+                s_mem: Some(s_mem),
+                s_bytes,
+            })
+        }
+        _ => Err(vk::Result::ERROR_FEATURE_NOT_PRESENT),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn persistent_buffer_registry_reuses_and_evicts_lru() {
+        let mut reg: PersistentBufferRegistry<u32> = PersistentBufferRegistry::new(100);
+        let mut destroyed = Vec::new();
+        let k1 = WeightCacheKey {
+            ptr_addr: 0x1000,
+            byte_len: 60,
+            quant_tag: 1,
+        };
+        let k2 = WeightCacheKey {
+            ptr_addr: 0x2000,
+            byte_len: 60,
+            quant_tag: 2,
+        };
+
+        // 100 consecutive lookups of k1 => 1 upload + 99 cache hits
+        for _ in 0..100 {
+            let h = reg
+                .get_or_upload_with::<_, _, ()>(k1, 60, || Ok(1), |id| destroyed.push(id))
+                .unwrap();
+            assert_eq!(*h, 1);
+        }
+        assert_eq!(reg.upload_count, 1);
+        assert_eq!(reg.hit_count, 99);
+        assert_eq!(reg.used_vram_bytes(), 60);
+        assert!(destroyed.is_empty());
+
+        // Inserting k2 (60 B) exceeds 100 B ceiling -> evicts k1 cleanly
+        let h2 = reg
+            .get_or_upload_with::<_, _, ()>(k2, 60, || Ok(2), |id| destroyed.push(id))
+            .unwrap();
+        assert_eq!(*h2, 2);
+        assert_eq!(reg.eviction_count, 1);
+        assert_eq!(destroyed, vec![1]);
+        assert_eq!(reg.used_vram_bytes(), 60);
+    }
+
+    #[test]
+    fn gpu_dispatch_policy_routes_q8_q4_f32_and_defers_k_quants_to_cpu_neon() {
+        let f32_mat = WeightMatrix::F32 {
+            rows: 256,
+            cols: 64,
+            data: vec![0.0; 256 * 64],
+        };
+        let q8_mat = WeightMatrix::Q8_0 {
+            rows: 256,
+            cols: 64,
+            scales: vec![1.0; 256 * 2],
+            quants: vec![0i8; 256 * 64],
+        };
+        let q4_mat = WeightMatrix::Q4_0 {
+            rows: 256,
+            cols: 64,
+            scales: vec![1.0; 256 * 2],
+            packed: vec![0u8; 256 * 32],
+        };
+        let q4k_mat = WeightMatrix::Q4_K {
+            rows: 256,
+            cols: 256,
+            blocks: vec![0u8; 256 * 144],
+        };
+        let q6k_mat = WeightMatrix::Q6_K {
+            rows: 256,
+            cols: 256,
+            blocks: vec![0u8; 256 * 210],
+        };
+
+        assert_eq!(GpuDispatchPolicy::route(&f32_mat), DispatchRoute::GpuF32);
+        assert_eq!(GpuDispatchPolicy::route(&q8_mat), DispatchRoute::GpuQ8_0);
+        assert_eq!(GpuDispatchPolicy::route(&q4_mat), DispatchRoute::GpuQ4_0);
+        assert_eq!(GpuDispatchPolicy::route(&q4k_mat), DispatchRoute::CpuNeonParallel);
+        assert_eq!(GpuDispatchPolicy::route(&q6k_mat), DispatchRoute::CpuNeonParallel);
+        assert!(GpuDispatchPolicy::weight_cache_key(&q8_mat).is_some());
+        assert!(GpuDispatchPolicy::weight_cache_key(&q4_mat).is_some());
+    }
 }

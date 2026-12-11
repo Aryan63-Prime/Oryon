@@ -14,11 +14,28 @@ android {
         applicationId = "com.oryon.ai"
         minSdk = 29
         targetSdk = 35
-        versionCode = 1
-        versionName = "0.2.0"
+        versionCode = 2
+        versionName = "1.0.0-ultra"
 
         ndk {
             abiFilters += listOf("arm64-v8a")
+        }
+    }
+
+    flavorDimensions += "silicon"
+    productFlavors {
+        create("universal") {
+            dimension = "silicon"
+            buildConfigField("String", "ORYON_SILICON_PROFILE", "\"UNIVERSAL_ARM64\"")
+        }
+        create("sm8750") {
+            dimension = "silicon"
+            applicationIdSuffix = ".sm8750"
+            versionNameSuffix = "-sm8750"
+            buildConfigField("String", "ORYON_SILICON_PROFILE", "\"SM8750_HTP_V79\"")
+            ndk {
+                abiFilters += "arm64-v8a"
+            }
         }
     }
 
@@ -35,6 +52,7 @@ android {
 
     buildFeatures {
         compose = true
+        buildConfig = true
     }
 
     packaging {

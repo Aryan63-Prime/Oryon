@@ -814,7 +814,7 @@ class OryonAccessibilityService : AccessibilityService() {
                         node.packageName?.toString()?.takeIf { it.isNotBlank() } ?: pkg
                     }
                     val nodeClass = safeNodeOp("") { node.className?.toString().orEmpty() }
-                    val cleanLabel = UntrustedObservationSanitizer.sanitizeText(label, maxChars = 120)
+                    val cleanLabel = UiTreePruner.normalizeLabel(label)
                     val dedupKey = Triple(role, cleanLabel, boundsStr)
                     pinnedByKey.putIfAbsent(
                         dedupKey,

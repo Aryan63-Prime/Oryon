@@ -37,4 +37,29 @@ object OryonEngine {
     ): String?
 
     external fun nativeRelease(handle: Long)
+
+    external fun nativeLoadLora(path: String): Boolean
+
+    external fun nativeUnloadLora(): Boolean
+
+    @Volatile
+    var activeLoraPath: String? = null
+        private set
+
+    fun loadLoraSafely(path: String): Boolean {
+        val clean = path.trim()
+        if (clean.isEmpty()) return false
+        val ok = runCatching { nativeLoadLora(clean) }.getOrDefault(false)
+        if (ok) {
+            activeLoraPath = clean
+        }
+        return ok
+    }
+
+    fun unloadLoraSafely(): Boolean {
+        val hadActive = activeLoraPath != null
+        val unloaded = runCatching { nativeUnloadLora() }.getOrDefault(false)
+        activeLoraPath = null
+        return unloaded || hadActive
+    }
 }

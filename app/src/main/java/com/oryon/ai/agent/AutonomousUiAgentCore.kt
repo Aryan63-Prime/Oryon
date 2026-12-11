@@ -23,6 +23,12 @@ data class PrunedUiNode(
 object UiTreePruner {
     private val whitespaceRegex = Regex("\\s+")
 
+    fun normalizeLabel(raw: String): String =
+        UntrustedObservationSanitizer.sanitizeText(
+            raw.replace('\n', ' ').replace(whitespaceRegex, " ").trim(),
+            maxChars = 120,
+        )
+
     fun prune(
         rawNodes: List<PrunedUiNode>,
         maxNodes: Int = 40,
@@ -32,11 +38,7 @@ object UiTreePruner {
         val out = ArrayList<PrunedUiNode>(minOf(rawNodes.size, maxNodes))
 
         for (raw in rawNodes) {
-            val normalizedLabel = raw.label
-                .replace('\n', ' ')
-                .replace(whitespaceRegex, " ")
-                .trim()
-            val cleanLabel = UntrustedObservationSanitizer.sanitizeText(normalizedLabel, maxChars = 120)
+            val cleanLabel = normalizeLabel(raw.label)
             val isInteractive = raw.clickable || raw.editable || raw.scrollable
             if (!isInteractive && cleanLabel.isBlank()) continue
 

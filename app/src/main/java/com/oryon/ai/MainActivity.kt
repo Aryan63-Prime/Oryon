@@ -8,11 +8,14 @@ import android.content.ComponentCallbacks2
 import android.content.Context
 import android.content.ContextWrapper
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.net.Uri
+import android.os.BatteryManager
 import android.os.Build
 import android.os.Bundle
+import android.os.Debug
 import android.os.Environment
 import android.os.PowerManager
 import android.provider.Settings
@@ -109,6 +112,7 @@ import com.oryon.ai.models.ModelPackageFormat
 import com.oryon.ai.models.ModelUrlValidator
 import com.oryon.ai.models.ValidatedModelImport
 import com.oryon.ai.vision.VisionPromptBuilder
+import com.oryon.ai.runtime.BenchmarkSample
 import com.oryon.ai.runtime.ContextWindowPlan
 import com.oryon.ai.runtime.InfiniteContextManager
 import com.oryon.ai.runtime.OryonRuntimeController
@@ -2861,6 +2865,142 @@ fun OryonApp(
                     return@launch
                 }
 
+                if (spec.toolName == "lora_manage") {
+                    val reqAction = spec.args["action"].orEmpty()
+                    val pathArg = spec.args["path"].orEmpty().trim()
+                    val (loraReply, ok) = when (reqAction) {
+                        "unload" -> {
+                            val removed = withContext(Dispatchers.IO) { OryonEngine.unloadLoraSafely() }
+                            LanguageMirrorDetector.formatHardwareConfirmation(
+                                language = route.language,
+                                englishText = if (removed) {
+                                    "Unloaded active native LoRA cartridge (0 LLM tokens)."
+                                } else {
+                                    "No native LoRA cartridge is currently loaded."
+                                },
+                                hinglishText = if (removed) {
+                                    "Active native LoRA cartridge unload kar diya gaya (0 LLM tokens)."
+                                } else {
+                                    "Abhi koi native LoRA cartridge load nahi hai."
+                                },
+                                hindiText = if (removed) {
+                                    "सक्रिय नेटिव LoRA कार्ट्रिज अनलोड कर दिया गया (0 LLM टोकन)।"
+                                } else {
+                                    "वर्तमान में कोई नेटिव LoRA कार्ट्रिज लोड नहीं है।"
+                                },
+                            ) to true
+                        }
+                        "load" -> {
+                            if (pathArg.isEmpty() || pathArg.contains('\u0000')) {
+                                LanguageMirrorDetector.formatHardwareConfirmation(
+                                    language = route.language,
+                                    englishText = "Invalid LoRA cartridge path.",
+                                    hinglishText = "LoRA cartridge path sahi nahi hai.",
+                                    hindiText = "अमान्य LoRA कार्ट्रिज पथ।",
+                                ) to false
+                            } else {
+                                val loaded = withContext(Dispatchers.IO) {
+                                    val file = File(pathArg)
+                                    file.isFile && file.canRead() && OryonEngine.loadLoraSafely(file.absolutePath)
+                                }
+                                if (loaded) {
+                                    val noteRuntime = if (activeRuntime != ActiveRuntime.RUST_JNI) {
+                                        " Active for Rust GGUF/ORYN turns."
+                                    } else {
+                                        " Hot-swapped live on Rust native decoder."
+                                    }
+                                    LanguageMirrorDetector.formatHardwareConfirmation(
+                                        language = route.language,
+                                        englishText = "Loaded `ORYLORA1` cartridge `$pathArg`.$noteRuntime",
+                                        hinglishText = "`ORYLORA1` cartridge `$pathArg` load ho gaya.$noteRuntime",
+                                        hindiText = "`ORYLORA1` कार्ट्रिज `$pathArg` लोड किया गया।$noteRuntime",
+                                    ) to true
+                                } else {
+                                    LanguageMirrorDetector.formatHardwareConfirmation(
+                                        language = route.language,
+                                        englishText = "Failed to load LoRA cartridge from `$pathArg` (verify file exists and uses valid `ORYLORA1` format).",
+                                        hinglishText = "`$pathArg` se LoRA cartridge load nahi ho paya (file aur `ORYLORA1` format check karein).",
+                                        hindiText = "`$pathArg` से LoRA कार्ट्रिज लोड नहीं हो सका (फ़ाइल और `ORYLORA1` फ़ॉर्मैट जाँचें)।",
+                                    ) to false
+                                }
+                            }
+                        }
+                        else -> {
+                            val activePath = OryonEngine.activeLoraPath
+                            if (activePath.isNullOrBlank()) {
+                                LanguageMirrorDetector.formatHardwareConfirmation(
+                                    language = route.language,
+                                    englishText = "No native `ORYLORA1` cartridge loaded. Use `/lora <path>` to load or `/lora unload` to clear.",
+                                    hinglishText = "Abhi koi native `ORYLORA1` cartridge load nahi hai. Load karne ke liye `/lora <path>` chalayein.",
+                                    hindiText = "कोई नेटिव `ORYLORA1` कार्ट्रिज लोड नहीं है। लोड करने के लिए `/lora <path>` उपयोग करें।",
+                                ) to true
+                            } else {
+                                LanguageMirrorDetector.formatHardwareConfirmation(
+                                    language = route.language,
+                                    englishText = "Active native `ORYLORA1` cartridge: `$activePath`",
+                                    hinglishText = "Active native `ORYLORA1` cartridge: `$activePath`",
+                                    hindiText = "सक्रिय नेटिव `ORYLORA1` कार्ट्रिज: `$activePath`",
+                                ) to true
+                            }
+                        }
+                    }
+                    val doneSteps = composeDirectSteps(
+                        RuntimeStep(
+                            title = if (ok) "LoRA Cartridge · Verified" else "LoRA Cartridge Notice",
+                            detail = "Hot-swap · 0 LLM tokens",
+                            status = if (ok) StepStatus.COMPLETED else StepStatus.WAITING,
+                        ),
+                    )
+                    withContext(Dispatchers.Main) {
+                        if (generationEpoch.get() == myGenEpoch && replyIdx in messages.indices) {
+                            messages[replyIdx] = messages[replyIdx].copy(
+                                text = loraReply,
+                                stats = "LoRA · ${route.latencyMs} ms · 0 tok",
+                                modelName = if (modelReady) loadedModelFileName else "Oryon LoRA",
+                                acceleratorName = "Rust Native · 0 tok",
+                                steps = doneSteps,
+                            )
+                            upsertActiveSession()
+                        }
+                    }
+                    return@launch
+                }
+
+                if (spec.toolName == "silicon_bench") {
+                    val reqAction = spec.args["action"].orEmpty()
+                    val reportText = if (reqAction == "status") {
+                        controller.benchmarkHarness.formatMarkdownReport()
+                    } else {
+                        withContext(Dispatchers.Default) {
+                            controller.benchmarkHarness.runInstantMicroBench(
+                                pqcCipher = controller.pqcCipher,
+                                thermalConductor = thermalConductor,
+                            )
+                        }
+                    }
+                    val doneSteps = composeDirectSteps(
+                        RuntimeStep(
+                            title = "Silicon Benchmark · ${BuildConfig.ORYON_SILICON_PROFILE}",
+                            detail = "ML-KEM-768 + Thermal Guard · 0 LLM tokens",
+                            status = StepStatus.COMPLETED,
+                        ),
+                    )
+                    withContext(Dispatchers.Main) {
+                        if (generationEpoch.get() == myGenEpoch && replyIdx in messages.indices) {
+                            messages[replyIdx] = messages[replyIdx].copy(
+                                text = reportText,
+                                stats = "Benchmark · ${route.latencyMs} ms · 0 tok",
+                                modelName = "Oryon Silicon Profiler",
+                                acceleratorName = "${BuildConfig.ORYON_SILICON_PROFILE} · 0 tok",
+                                steps = doneSteps,
+                            )
+                            runCatching { listState.animateScrollToItem(replyIdx) }
+                            upsertActiveSession()
+                        }
+                    }
+                    return@launch
+                }
+
                 if (route.riskLevel == ActionRiskLevel.EXTERNAL_CONFIRM &&
                     !npuEngine.phoneTools.hasBuiltInConfirmationGate(spec.toolName)
                 ) {
@@ -4116,6 +4256,23 @@ fun OryonApp(
                             if (metrics.decodeTokPerSec > 0.0) {
                                 lastDecodeTokPerSec = metrics.decodeTokPerSec
                                 lastPrefillTokPerSec = metrics.prefillTokPerSec
+                                val batteryTempC = runCatching {
+                                    val batt = context.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+                                    val tenths = batt?.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, 0) ?: 0
+                                    tenths / 10f
+                                }.getOrDefault(0f)
+                                val rssMb = (Debug.getNativeHeapAllocatedSize() / (1024L * 1024L)).coerceAtLeast(1L)
+                                controller.benchmarkHarness.record(
+                                    BenchmarkSample(
+                                        elapsedSec = (System.currentTimeMillis() / 1000L),
+                                        ttftMs = metrics.ttftMs.toLong(),
+                                        decodeTokPerSec = metrics.decodeTokPerSec,
+                                        thermalTier = thermalConductor.currentBudget().tier,
+                                        batteryTempC = batteryTempC,
+                                        rssMb = rssMb,
+                                        pqcEncryptMicros = 0L,
+                                    ),
+                                )
                             }
                             if (metrics.ttftMs > 0) {
                                 lastTtftMs = metrics.ttftMs
@@ -5401,7 +5558,7 @@ fun OryonApp(
                                         SlashCommandPopup(
                                             suggestions = slashSuggestions,
                                             onSelect = { spec ->
-                                                inputText = if (spec.command in setOf("/status", "/device", "/screen", "/read", "/eyes", "/vision", "/docs", "/live", "/scribe", "/scan", "/skills")) {
+                                                inputText = if (spec.command in setOf("/status", "/device", "/screen", "/read", "/eyes", "/vision", "/docs", "/live", "/scribe", "/scan", "/skills", "/bench")) {
                                                     spec.command
                                                 } else {
                                                     "${spec.command} "

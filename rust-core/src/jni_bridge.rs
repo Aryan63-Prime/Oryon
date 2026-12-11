@@ -1,12 +1,13 @@
 use crate::config::MAX_SEQ_LEN;
 use crate::gguf::load_gguf;
+use crate::lora::LoraCartridgeManager;
 use crate::model::{RunState, Transformer};
 use crate::npu_qnn::{probe_hardware, qnn_status};
 use crate::sampler::{Sampler, SamplerConfig};
 use crate::tokenizer::{BpeTokenizer, MAX_TOKEN_BYTES};
 use crate::vulkan_gpu::VulkanGpu;
 use jni::objects::{JClass, JObject, JString, JValue};
-use jni::sys::{jfloat, jint, jlong, jstring};
+use jni::sys::{jboolean, jfloat, jint, jlong, jstring, JNI_FALSE, JNI_TRUE};
 use jni::JNIEnv;
 use std::collections::HashMap;
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -66,6 +67,11 @@ struct EngineSlot {
 
 static HANDLE_TABLE: OnceLock<Mutex<HashMap<jlong, EngineSlot>>> = OnceLock::new();
 static NEXT_HANDLE_ID: AtomicI64 = AtomicI64::new(1);
+static LORA_MANAGER: OnceLock<LoraCartridgeManager> = OnceLock::new();
+
+fn lora_manager() -> &'static LoraCartridgeManager {
+    LORA_MANAGER.get_or_init(LoraCartridgeManager::new)
+}
 
 fn handle_table() -> &'static Mutex<HashMap<jlong, EngineSlot>> {
     HANDLE_TABLE.get_or_init(|| Mutex::new(HashMap::new()))
@@ -391,6 +397,7 @@ pub extern "system" fn Java_com_oryon_ai_OryonEngine_nativeGenerate(
         let mut prefill_aborted = false;
         let mut callback_failed = false;
         slot.cancelled.store(false, Ordering::Release);
+        let active_lora = lora_manager().active_adapter();
 
         let expected_prefill_end = prompt_tokens.len().min(max_pos).min(eng.model.config.max_seq_len);
         for &pt in &prompt_tokens[reuse..] {
@@ -404,22 +411,24 @@ pub extern "system" fn Java_com_oryon_ai_OryonEngine_nativeGenerate(
                 break;
             }
             if eng.backend_mode == 2 {
-                eng.model.forward(
+                eng.model.forward_with_lora(
                     pt_idx,
                     pos,
                     &mut eng.state,
                     n_threads,
                     Some(&mut eng.gpu),
                     &mut gpu_executed,
+                    active_lora.as_deref(),
                 );
             } else {
-                eng.model.forward(
+                eng.model.forward_with_lora(
                     pt_idx,
                     pos,
                     &mut eng.state,
                     n_threads,
                     None,
                     &mut gpu_executed,
+                    active_lora.as_deref(),
                 );
             }
             history.push(pt);
@@ -495,22 +504,24 @@ pub extern "system" fn Java_com_oryon_ai_OryonEngine_nativeGenerate(
 
             history.push(next_tok);
             if eng.backend_mode == 2 {
-                eng.model.forward(
+                eng.model.forward_with_lora(
                     next_idx,
                     pos,
                     &mut eng.state,
                     n_threads,
                     Some(&mut eng.gpu),
                     &mut gpu_executed,
+                    active_lora.as_deref(),
                 );
             } else {
-                eng.model.forward(
+                eng.model.forward_with_lora(
                     next_idx,
                     pos,
                     &mut eng.state,
                     n_threads,
                     None,
                     &mut gpu_executed,
+                    active_lora.as_deref(),
                 );
             }
             pos += 1;
@@ -588,6 +599,36 @@ pub extern "system" fn Java_com_oryon_ai_OryonEngine_nativeRelease(
     let _ = catch_unwind(AssertUnwindSafe(|| {
         drop(remove_slot(handle));
     }));
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_oryon_ai_OryonEngine_nativeLoadLora(
+    mut env: JNIEnv,
+    _class: JClass,
+    path: JString,
+) -> jboolean {
+    let ok = catch_unwind(AssertUnwindSafe(|| -> bool {
+        let p: String = match env.get_string(&path) {
+            Ok(s) => s.into(),
+            Err(_) => {
+                clear_pending_jni_exception(&mut env);
+                return false;
+            }
+        };
+        lora_manager().load_from_file(&p).is_ok()
+    }))
+    .unwrap_or(false);
+    clear_pending_jni_exception(&mut env);
+    if ok { JNI_TRUE } else { JNI_FALSE }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_oryon_ai_OryonEngine_nativeUnloadLora(
+    _env: JNIEnv,
+    _class: JClass,
+) -> jboolean {
+    let unloaded = catch_unwind(AssertUnwindSafe(|| lora_manager().unload())).unwrap_or(false);
+    if unloaded { JNI_TRUE } else { JNI_FALSE }
 }
 
 #[cfg(test)]

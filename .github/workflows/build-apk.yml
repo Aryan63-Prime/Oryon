@@ -27,11 +27,12 @@ jobs:
       - name: Install pinned cargo-ndk
         run: cargo install --locked cargo-ndk --version 4.1.2
 
-      - name: Check Rust host build
+      - name: Check Rust host & ARM64 cross-check
         run: |
           cd rust-core
-          cargo check --locked
           cargo test --locked
+          cargo check --locked
+          cargo check --locked --target aarch64-linux-android
 
       - name: Build liboryon_lm.so for arm64-v8a (Snapdragon 8 Elite)
         env:
@@ -42,16 +43,22 @@ jobs:
           cd rust-core
           cargo ndk -t arm64-v8a -o ../app/src/main/jniLibs build --release --locked
 
-      - name: Set up Gradle & Assemble Debug APK
+      - name: Set up Gradle & Assemble Universal + SM8750 APKs
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: "8.11.1"
 
-      - name: Run Unit Tests & Build APK
-        run: gradle testDebugUnitTest assembleDebug --no-daemon
+      - name: Run Unit Tests & Build APKs
+        run: gradle testUniversalDebugUnitTest assembleUniversalDebug assembleSm8750Debug --no-daemon
 
-      - name: Upload Installable APK
+      - name: Upload Lean SM8750 APK
         uses: actions/upload-artifact@v4
         with:
-          name: oryon-ai-iqoo13-apk
-          path: app/build/outputs/apk/debug/app-debug.apk
+          name: oryon-ultra-sm8750-apk
+          path: app/build/outputs/apk/sm8750/debug/*.apk
+
+      - name: Upload Universal Debug APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: oryon-universal-debug-apk
+          path: app/build/outputs/apk/universal/debug/*.apk

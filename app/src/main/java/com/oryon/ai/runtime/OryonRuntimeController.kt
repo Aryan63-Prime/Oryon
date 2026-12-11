@@ -1,6 +1,7 @@
 package com.oryon.ai.runtime
 
 import android.content.Context
+import com.oryon.ai.BuildConfig
 import com.oryon.ai.ChatSessionStore
 import com.oryon.ai.LocalAudioRecorder
 import com.oryon.ai.NpuLiteRtEngine
@@ -75,6 +76,9 @@ class OryonRuntimeController(
     val thinkingEscalator: AdaptiveThinkingEscalator = AdaptiveThinkingEscalator(decisionEngine)
     val cameraFrameBudgetGuard: CameraFrameBudgetGuard = CameraFrameBudgetGuard()
     val autonomousTaskRunner: AutonomousTaskRunner = AutonomousTaskRunner()
+    val benchmarkHarness: SiliconBenchmarkHarness = SiliconBenchmarkHarness(
+        deviceProfile = BuildConfig.ORYON_SILICON_PROFILE,
+    )
     val skillRepository: OryonSkillRepository = OryonSkillRepository(
         storeFile = File(appContext.filesDir, "skills.pq.enc"),
         pqcCipher = pqcCipher,

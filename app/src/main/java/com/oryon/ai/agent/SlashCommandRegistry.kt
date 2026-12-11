@@ -146,6 +146,20 @@ object SlashCommandRegistry {
             description = "Run multi-step autonomous cross-app UI task (stops before Pay/Checkout)",
             riskLevel = ActionRiskLevel.EXTERNAL_CONFIRM,
         ),
+        SlashCommandSpec(
+            command = "/lora",
+            aliases = emptyList(),
+            usage = "/lora [status|unload|<path>]",
+            description = "Hot-swap, inspect, or unload native ORYLORA1 LoRA cartridge (0 tok)",
+            riskLevel = ActionRiskLevel.SAFE_READ_ONLY,
+        ),
+        SlashCommandSpec(
+            command = "/bench",
+            aliases = emptyList(),
+            usage = "/bench [run|status]",
+            description = "Run 10-iteration ML-KEM-768 + thermal micro-benchmark (0 tok)",
+            riskLevel = ActionRiskLevel.SAFE_READ_ONLY,
+        ),
     )
 
     fun isBuiltInCommand(slashName: String): Boolean {
@@ -621,6 +635,60 @@ object SlashCommandRegistry {
                         rationale = "Autonomous cross-app UI task (requires confirmation & stops before Pay)",
                     )
                 }
+            }
+            "/lora" -> {
+                val argRaw = trimmed.drop(cmd.length).trim()
+                when {
+                    argRaw.isEmpty() || argRaw.equals("status", ignoreCase = true) -> DecisionRouteResult(
+                        intent = RouteIntent.DIRECT_TOOL,
+                        riskLevel = ActionRiskLevel.SAFE_READ_ONLY,
+                        confidence = 1.0f,
+                        language = language,
+                        tier = RouterTier.SLASH_COMMAND,
+                        latencyMs = elapsedMs,
+                        directTool = ToolDispatchSpec("lora_manage", mapOf("action" to "status")),
+                        rationale = "Inspect active native LoRA cartridge",
+                    )
+                    argRaw.equals("unload", ignoreCase = true) || argRaw.equals("off", ignoreCase = true) ->
+                        DecisionRouteResult(
+                            intent = RouteIntent.DIRECT_TOOL,
+                            riskLevel = ActionRiskLevel.SAFE_READ_ONLY,
+                            confidence = 1.0f,
+                            language = language,
+                            tier = RouterTier.SLASH_COMMAND,
+                            latencyMs = elapsedMs,
+                            directTool = ToolDispatchSpec("lora_manage", mapOf("action" to "unload")),
+                            rationale = "Unload active native LoRA cartridge",
+                        )
+                    else -> DecisionRouteResult(
+                        intent = RouteIntent.DIRECT_TOOL,
+                        riskLevel = ActionRiskLevel.SAFE_REVERSIBLE,
+                        confidence = 1.0f,
+                        language = language,
+                        tier = RouterTier.SLASH_COMMAND,
+                        latencyMs = elapsedMs,
+                        directTool = ToolDispatchSpec("lora_manage", mapOf("action" to "load", "path" to argRaw)),
+                        rationale = "Hot-swap native ORYLORA1 LoRA cartridge",
+                    )
+                }
+            }
+            "/bench" -> {
+                val arg = trimmed.drop(cmd.length).trim().lowercase()
+                val action = when (arg) {
+                    "", "run" -> "run"
+                    "status" -> "status"
+                    else -> return null
+                }
+                DecisionRouteResult(
+                    intent = RouteIntent.DIRECT_TOOL,
+                    riskLevel = ActionRiskLevel.SAFE_READ_ONLY,
+                    confidence = 1.0f,
+                    language = language,
+                    tier = RouterTier.SLASH_COMMAND,
+                    latencyMs = elapsedMs,
+                    directTool = ToolDispatchSpec("silicon_bench", mapOf("action" to action)),
+                    rationale = "Silicon PQC & thermal benchmark",
+                )
             }
             else -> null
         }

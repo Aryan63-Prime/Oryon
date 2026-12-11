@@ -1,4 +1,5 @@
 use crate::config::{ModelConfig, QuantType};
+use crate::lora::LoraAdapter;
 use crate::quant::WeightMatrix;
 use crate::vulkan_gpu::VulkanGpu;
 use crate::tensor::{apply_rope_head, rms_norm, silu, softmax_inplace};
@@ -77,7 +78,20 @@ impl RunState {
 
 impl Transformer {
     pub fn forward(&self, token: usize, pos: usize, state: &mut RunState, n_threads: usize,
-        mut gpu: Option<&mut VulkanGpu>, gpu_executed: &mut bool) {
+        gpu: Option<&mut VulkanGpu>, gpu_executed: &mut bool) {
+        self.forward_with_lora(token, pos, state, n_threads, gpu, gpu_executed, None);
+    }
+
+    pub fn forward_with_lora(
+        &self,
+        token: usize,
+        pos: usize,
+        state: &mut RunState,
+        n_threads: usize,
+        mut gpu: Option<&mut VulkanGpu>,
+        gpu_executed: &mut bool,
+        lora: Option<&LoraAdapter>,
+    ) {
         let cfg = &self.config;
         let kv_dim = cfg.kv_dim();
         let q_dim = cfg.q_dim();
@@ -111,6 +125,7 @@ impl Transformer {
         let dim = cfg.dim;
         let kv_blocks_per_pos = kv_dim.div_ceil(32);
         let inv_sqrt_hd = 1.0 / (head_dim as f32).sqrt();
+        let mut lora_scratch = [0.0f32; 128];
 
         self.token_embedding.dequantize_row(token, &mut state.x);
 
@@ -127,16 +142,26 @@ impl Transformer {
             } else {
                 layer.wq.matvec(&state.xb[..dim], &mut state.q, n_threads);
             }
-            for (matrix, output) in [(&layer.wk, &mut state.k), (&layer.wv, &mut state.v)] {
-                if let Some(gpu) = gpu.as_deref_mut() {
-                    if !gpu.dispatch_matvec(matrix, &state.xb[..dim], output) {
-                        matrix.matvec(&state.xb[..dim], output, n_threads);
-                    } else {
-                        *gpu_executed = true;
-                    }
+            if let Some(adapter) = lora {
+                apply_layer_lora(adapter, l, "q_proj", &state.xb[..dim], &mut state.q, &mut lora_scratch);
+            }
+            if let Some(gpu) = gpu.as_deref_mut() {
+                if !gpu.dispatch_matvec(&layer.wk, &state.xb[..dim], &mut state.k) {
+                    layer.wk.matvec(&state.xb[..dim], &mut state.k, n_threads);
                 } else {
-                    matrix.matvec(&state.xb[..dim], output, n_threads);
+                    *gpu_executed = true;
                 }
+                if !gpu.dispatch_matvec(&layer.wv, &state.xb[..dim], &mut state.v) {
+                    layer.wv.matvec(&state.xb[..dim], &mut state.v, n_threads);
+                } else {
+                    *gpu_executed = true;
+                }
+            } else {
+                layer.wk.matvec(&state.xb[..dim], &mut state.k, n_threads);
+                layer.wv.matvec(&state.xb[..dim], &mut state.v, n_threads);
+            }
+            if let Some(adapter) = lora {
+                apply_layer_lora(adapter, l, "v_proj", &state.xb[..dim], &mut state.v, &mut lora_scratch);
             }
 
             for h in 0..cfg.n_heads {
@@ -192,6 +217,9 @@ impl Transformer {
                     layer.wo.matvec(&state.xb[..q_dim], &mut state.xb2, n_threads);
                 } else { *gpu_executed = true; }
             } else { layer.wo.matvec(&state.xb[..q_dim], &mut state.xb2, n_threads); }
+            if let Some(adapter) = lora {
+                apply_layer_lora(adapter, l, "o_proj", &state.xb[..q_dim], &mut state.xb2, &mut lora_scratch);
+            }
             for i in 0..dim {
                 state.x[i] += state.xb2[i];
             }
@@ -403,6 +431,27 @@ fn dequant_q8_cache(cache: &[i8], scales: &[f32], index: usize, scale_block: usi
         .filter(|s| s.is_finite())
         .unwrap_or(1.0);
     cache.get(index).map(|&v| v as f32 * scale).unwrap_or(0.0)
+}
+
+fn apply_layer_lora(
+    adapter: &LoraAdapter,
+    layer_idx: usize,
+    proj: &str,
+    input: &[f32],
+    output: &mut [f32],
+    scratch: &mut [f32; 128],
+) {
+    use std::io::Write;
+    let mut key_buf = [0u8; 48];
+    let mut cursor = &mut key_buf[..];
+    if write!(cursor, "layers.{layer_idx}.{proj}").is_err() {
+        return;
+    }
+    let rem = cursor.len();
+    let written = 48 - rem;
+    if let Ok(key) = std::str::from_utf8(&key_buf[..written]) {
+        adapter.apply_delta(key, input, output, scratch);
+    }
 }
 
 fn dispatch_one(
